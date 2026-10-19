@@ -86,6 +86,43 @@ test('reconcileSlotRange fails closed on repeated pagination or descending slots
   );
 });
 
+test('reconcileSlotRange forwards the server pagination token', async () => {
+  const tokens: Array<string | null | undefined> = [];
+  let pumpCalls = 0;
+  const rpc = {
+    async transactionsForAddress(
+      program: string, _from: number, _to: number, _limit?: number, paginationToken?: string | null
+    ) {
+      tokens.push(paginationToken);
+      if (program === PUMP_PROGRAM) {
+        pumpCalls++;
+        return pumpCalls === 1
+          ? { data: [transactionItem()], paginationToken: 'cursor-1' }
+          : { data: [], paginationToken: null };
+      }
+      return { data: [], paginationToken: null };
+    }
+  };
+  await reconcileSlotRange(rpc, item.slot, item.slot);
+  assert.deepEqual(tokens, [null, 'cursor-1', null]);
+});
+
+test('reconcileSlotRange continues across empty pages while the cursor advances', async () => {
+  let pumpCalls = 0;
+  const rpc = {
+    async transactionsForAddress(program: string) {
+      if (program !== PUMP_PROGRAM) return { data: [], paginationToken: null };
+      pumpCalls++;
+      if (pumpCalls === 1) return { data: [transactionItem()], paginationToken: 'a' };
+      if (pumpCalls === 2) return { data: [], paginationToken: 'b' };
+      return { data: [], paginationToken: null };
+    }
+  };
+  const result = await reconcileSlotRange(rpc, item.slot, item.slot);
+  assert.equal(result.events.length, 1);
+  assert.equal(result.pages, 4);
+});
+
 test('reconcile estimates are bounded and deterministic', () => {
   assert.deepEqual(estimateReconcileCredits(5_600, 100, 500), { pages: 1_120, credits: 56_000 });
   assert.deepEqual(estimateReconcileCredits(0, 100, 500), { pages: 0, credits: 0 });

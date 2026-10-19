@@ -11,7 +11,8 @@ export interface TransactionsForAddressRpc {
     program: string,
     fromSlot: number,
     toSlot: number,
-    limit?: number
+    limit?: number,
+    paginationToken?: string | null
   ): Promise<TransactionsForAddressPage>;
 }
 
@@ -65,20 +66,20 @@ export async function reconcileSlotRange(
     let paginationToken: string | null = null;
     let lastSlot = fromSlot;
     let programPages = 0;
-    const seenTokens = new Set<string>();
+    let noProgress = 0;
     do {
       if (programPages >= maxPages) throw new Error('Reconcile page limit reached');
       const requestedToken: string | null = paginationToken;
-      const page = await rpc.transactionsForAddress(program, fromSlot, toSlot, pageLimit);
+      const page = await rpc.transactionsForAddress(program, fromSlot, toSlot, pageLimit, requestedToken);
       validatePage(page, pageLimit);
-      if (page.data.length === 0 && page.paginationToken !== null) {
-        throw new Error('Invalid transactions-for-address page');
+      if (page.paginationToken !== null && page.paginationToken === requestedToken) {
+        // A recent slot can still be indexing and echo the same cursor; only a
+        // sustained lack of progress is a real pagination cycle.
+        noProgress++;
+        if (noProgress > 3) throw new Error('Invalid transactions-for-address pagination');
+      } else {
+        noProgress = 0;
       }
-      if (page.paginationToken !== null &&
-          (page.paginationToken === requestedToken || seenTokens.has(page.paginationToken))) {
-        throw new Error('Invalid transactions-for-address pagination');
-      }
-      if (page.paginationToken !== null) seenTokens.add(page.paginationToken);
       programPages++;
       pages++;
       estimatedCredits += Math.max(10, Math.ceil(page.data.length / 100) * 10);

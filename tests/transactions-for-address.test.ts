@@ -41,6 +41,10 @@ test('Helius transactionsForAddress sends a finalized full-history query without
       filters: { slot: { gte: 10, lte: 20 }, status: 'succeeded' }
     }]
   });
+
+  await client.transactionsForAddress(PUMP_PROGRAM, 10, 20, 500, 'cursor:7');
+  const secondBody = requestBody as unknown as { params: [string, Record<string, unknown>] };
+  assert.equal(secondBody.params[1].paginationToken, 'cursor:7');
 });
 
 test('Helius transactionsForAddress rejects malformed pages and query bounds', async () => {
@@ -58,6 +62,10 @@ test('Helius transactionsForAddress rejects malformed pages and query bounds', a
   );
   await assert.rejects(
     client.transactionsForAddress(PUMP_PROGRAM, 20, 10),
+    /Invalid transactions-for-address query/
+  );
+  await assert.rejects(
+    client.transactionsForAddress(PUMP_PROGRAM, 10, 20, 500, 'bad token'),
     /Invalid transactions-for-address query/
   );
 });

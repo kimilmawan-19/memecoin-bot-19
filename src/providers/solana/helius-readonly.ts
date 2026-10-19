@@ -19,7 +19,8 @@ export interface TransactionsForAddressPort {
     program: string,
     fromSlot: number,
     toSlot: number,
-    limit?: number
+    limit?: number,
+    paginationToken?: string | null
   ): Promise<TransactionsForAddressPage>;
 }
 
@@ -155,12 +156,16 @@ export class HeliusReadOnlyClient implements HeliusReadOnlyPort {
     program: string,
     fromSlot: number,
     toSlot: number,
-    limit = 500
+    limit = 500,
+    paginationToken?: string | null
   ): Promise<TransactionsForAddressPage> {
     if ((program !== PUMP_PROGRAM && program !== RAYDIUM_CPMM_PROGRAM) ||
         !Number.isSafeInteger(fromSlot) || fromSlot < 0 ||
         !Number.isSafeInteger(toSlot) || toSlot < fromSlot ||
-        !Number.isInteger(limit) || limit < 1 || limit > 1_000) {
+        !Number.isInteger(limit) || limit < 1 || limit > 1_000 ||
+        (paginationToken !== undefined && paginationToken !== null &&
+          (typeof paginationToken !== 'string' || paginationToken.length < 1 ||
+            paginationToken.length > 128 || /[\s\x00-\x1f]/.test(paginationToken)))) {
       throw new Error('Invalid transactions-for-address query');
     }
     const result = await this.call('getTransactionsForAddress', [
@@ -175,7 +180,8 @@ export class HeliusReadOnlyClient implements HeliusReadOnlyPort {
         filters: {
           slot: { gte: fromSlot, lte: toSlot },
           status: 'succeeded'
-        }
+        },
+        ...(paginationToken ? { paginationToken } : {})
       }
     ], {
       timeoutMs: TRANSACTIONS_TIMEOUT_MS,
