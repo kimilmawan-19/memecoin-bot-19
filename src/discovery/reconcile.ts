@@ -67,11 +67,28 @@ export async function reconcileSlotRange(
     let lastSlot = fromSlot;
     let programPages = 0;
     let noProgress = 0;
+    let currentLimit = pageLimit;
+    const minLimit = Math.min(50, pageLimit);
     do {
       if (programPages >= maxPages) throw new Error('Reconcile page limit reached');
       const requestedToken: string | null = paginationToken;
-      const page = await rpc.transactionsForAddress(program, fromSlot, toSlot, pageLimit, requestedToken);
-      validatePage(page, pageLimit);
+      // Pump create transactions are bulky in jsonParsed form; if a page blows
+      // the response cap, retry the same cursor with a smaller page. Credits
+      // scale with returned transactions, so this only costs extra requests.
+      let page: TransactionsForAddressPage | null = null;
+      while (page === null) {
+        try {
+          page = await rpc.transactionsForAddress(program, fromSlot, toSlot, currentLimit, requestedToken);
+        } catch (error) {
+          if (error instanceof Error && error.message === 'Transactions-for-address response too large' &&
+              currentLimit > minLimit) {
+            currentLimit = Math.max(minLimit, Math.floor(currentLimit / 2));
+            continue;
+          }
+          throw error;
+        }
+      }
+      validatePage(page, currentLimit);
       if (page.paginationToken !== null && page.paginationToken === requestedToken) {
         // A recent slot can still be indexing and echo the same cursor; only a
         // sustained lack of progress is a real pagination cycle.

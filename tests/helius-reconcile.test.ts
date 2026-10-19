@@ -123,6 +123,24 @@ test('reconcileSlotRange continues across empty pages while the cursor advances'
   assert.equal(result.pages, 4);
 });
 
+test('reconcileSlotRange shrinks page size when a response is too large', async () => {
+  const limits: number[] = [];
+  let pumpCalls = 0;
+  const rpc = {
+    async transactionsForAddress(program: string, _f: number, _t: number, limit?: number) {
+      if (program !== PUMP_PROGRAM) return { data: [], paginationToken: null };
+      limits.push(limit ?? -1);
+      pumpCalls++;
+      if (pumpCalls === 1) throw new Error('Transactions-for-address response too large');
+      if (pumpCalls === 2) return { data: [transactionItem()], paginationToken: null };
+      throw new Error('unreachable');
+    }
+  };
+  const result = await reconcileSlotRange(rpc, item.slot, item.slot, { pageLimit: 500 });
+  assert.deepEqual(limits, [500, 250]);
+  assert.equal(result.events.length, 1);
+});
+
 test('reconcile estimates are bounded and deterministic', () => {
   assert.deepEqual(estimateReconcileCredits(5_600, 100, 500), { pages: 1_120, credits: 56_000 });
   assert.deepEqual(estimateReconcileCredits(0, 100, 500), { pages: 0, credits: 0 });
