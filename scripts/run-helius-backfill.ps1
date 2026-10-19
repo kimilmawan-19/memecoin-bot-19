@@ -7,6 +7,8 @@ param(
   [int]$RpcRetries = 2
 )
 
+Write-Warning 'Deprecated: use scripts/run-helius-reconcile.ps1 for the bounded backfill and scripts/run-helius-stream.ps1 for continuous discovery.'
+
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $nodeCommand = Get-Command node -ErrorAction SilentlyContinue
 if (-not $nodeCommand) {

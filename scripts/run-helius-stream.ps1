@@ -1,0 +1,54 @@
+param(
+  [ValidateRange(1, 10000000)]
+  [int]$MaxGapSlots = 1800,
+  [ValidateRange(1, 100000000)]
+  [int]$MaxGapCredits = 20000,
+  [ValidateRange(1, 1000)]
+  [int]$PageLimit = 500
+)
+
+$repoRoot = Split-Path -Parent $PSScriptRoot
+$nodeCommand = Get-Command node -ErrorAction SilentlyContinue
+if (-not $nodeCommand) {
+  Write-Error 'Node.js 24 or newer is required.'
+  return
+}
+
+$nodeMajor = [int](& node -p "process.versions.node.split('.')[0]" 2>$null)
+if ($LASTEXITCODE -ne 0 -or $nodeMajor -lt 24) {
+  Write-Error 'Node.js 24 or newer is required.'
+  return
+}
+
+$keyHelper = Join-Path $PSScriptRoot 'helius-key.ps1'
+. $keyHelper
+$secret = Get-HeliusApiKeySecureString
+$secretPointer = [IntPtr]::Zero
+$previousApiKey = [Environment]::GetEnvironmentVariable('HELIUS_API_KEY', 'Process')
+$exitCode = 0
+
+Push-Location $repoRoot
+try {
+  $secretPointer = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($secret)
+  $env:HELIUS_API_KEY = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($secretPointer)
+
+  & node src/helius-stream.ts --max-gap-slots $MaxGapSlots --max-gap-credits $MaxGapCredits --page-limit $PageLimit
+  $exitCode = $LASTEXITCODE
+} finally {
+  if ($secretPointer -ne [IntPtr]::Zero) {
+    [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($secretPointer)
+  }
+  if ($previousApiKey -eq $null) {
+    Remove-Item Env:HELIUS_API_KEY -ErrorAction SilentlyContinue
+  } else {
+    $env:HELIUS_API_KEY = $previousApiKey
+  }
+  $secret.Dispose()
+  Remove-Variable secret, secretPointer, previousApiKey -ErrorAction SilentlyContinue
+  Pop-Location
+}
+
+if ($exitCode -ne 0) {
+  Write-Output 'Stream stopped after an error. The last successful checkpoint is preserved.'
+}
+exit $exitCode

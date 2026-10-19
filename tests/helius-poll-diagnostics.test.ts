@@ -24,3 +24,16 @@ test('signature row diagnostics reveal only the rejected field', () => {
       `Invalid signature row: ${field}`);
   }
 });
+
+test('stream and reconcile failures stay on the fixed-message allowlist', () => {
+  for (const message of [
+    'Discovery gap exceeds configured budget; review required',
+    'Discovery stream hint unverified; review required',
+    'Invalid Parsed Streams notification',
+    'Transactions-for-address response too large',
+    'Reconcile range exceeds configured budget; review required',
+    'Legacy checkpoint requires helius:reconcile before streaming'
+  ]) {
+    assert.equal(safePollFailureDetail(new Error(message)), message);
+  }
+});

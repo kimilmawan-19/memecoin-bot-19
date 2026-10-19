@@ -1,0 +1,214 @@
+import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
+import { test } from 'node:test';
+import type { DiscoveryBatch } from '../src/discovery/events.ts';
+import type { DiscoveryCheckpointV3 } from '../src/discovery/cursor-store.ts';
+import { PUMP_PROGRAM, RAYDIUM_CPMM_PROGRAM } from '../src/discovery/parse-transaction.ts';
+import { DiscoveryStreamSession, type StreamClientPort } from '../src/discovery/stream-session.ts';
+import type { ParsedStreamNotification, ParsedStreamsFilter, ProgramDescription } from '../src/providers/solana/parsed-streams.ts';
+import { SOLANA_MAINNET_GENESIS_HASH } from '../src/providers/solana/helius-readonly.ts';
+
+const fixture = JSON.parse(await readFile(
+  new URL('../fixtures/phase4-onchain.json', import.meta.url), 'utf8'));
+const item = fixture.cases[0] as {
+  signature: string; slot: number; blockTime: number; outerIndex: number; instruction: unknown;
+  expected: { mint: string };
+};
+
+function rawTransaction(slot: number, instructions: readonly unknown[] = []): unknown {
+  return {
+    slot,
+    blockTime: item.blockTime,
+    meta: { err: null, innerInstructions: [] },
+    transaction: { signatures: [item.signature], message: { instructions } }
+  };
+}
+
+function fixtureInstructions(): unknown[] {
+  const instructions: unknown[] = Array.from({ length: item.outerIndex + 1 }, () => ({
+    programId: '11111111111111111111111111111111'
+  }));
+  instructions[item.outerIndex] = item.instruction;
+  return instructions;
+}
+
+class FakeClient implements StreamClientPort {
+  connectCalls = 0;
+  subscriptions: ParsedStreamsFilter[] = [];
+  notificationHandler: ((notification: ParsedStreamNotification) => void) | null = null;
+  closeHandler: ((code: number) => void) | null = null;
+  faultHandler: ((error: Error) => void) | null = null;
+
+  async connect(): Promise<void> {
+    this.connectCalls++;
+  }
+
+  async subscribe(filter: ParsedStreamsFilter): Promise<number> {
+    this.subscriptions.push(filter);
+    return this.subscriptions.length;
+  }
+
+  onNotification(handler: (notification: ParsedStreamNotification) => void): void {
+    this.notificationHandler = handler;
+  }
+
+  onClose(handler: (code: number) => void): void {
+    this.closeHandler = handler;
+  }
+
+  onFault(handler: (error: Error) => void): void {
+    this.faultHandler = handler;
+  }
+
+  close(): void {}
+
+  async describeProgram(program: string): Promise<ProgramDescription> {
+    const pump = program === PUMP_PROGRAM;
+    return {
+      id: program,
+      name: pump ? 'pump' : 'raydium',
+      instructions: pump
+        ? ['create', 'create_v2', 'migrate', 'migrate_v2']
+        : ['initialize', 'initialize_with_permission'],
+      events: [],
+      roles: [],
+      schemaHash: (pump ? 'a' : 'b').repeat(64)
+    };
+  }
+
+  emit(notification: ParsedStreamNotification): void {
+    this.notificationHandler?.(notification);
+  }
+}
+
+function checkpoint(committedSlot: number, schemaHash = 'a'.repeat(64)): DiscoveryCheckpointV3 {
+  return {
+    schemaVersion: 3,
+    network: 'solana-mainnet',
+    genesisHash: SOLANA_MAINNET_GENESIS_HASH,
+    updatedAt: '2026-10-19T00:00:00.000Z',
+    committedSlot,
+    programs: {
+      [PUMP_PROGRAM]: { schemaHash, requiredInstructions: ['create', 'create_v2'] }
+    },
+    legacy: null
+  };
+}
+
+test('stream session reconciles its startup gap, verifies live hints, and advances the checkpoint', async () => {
+  const client = new FakeClient();
+  let finalized = item.slot;
+  const checkpoints: DiscoveryCheckpointV3[] = [];
+  const batches: DiscoveryBatch[] = [];
+  const errors: Error[] = [];
+  const reconciled: Array<{ from: number; to: number }> = [];
+  const session = new DiscoveryStreamSession(client, {
+    checkpoint: checkpoint(item.slot - 1),
+    verify: async (signature) => signature === item.signature
+      ? rawTransaction(item.slot + 1, fixtureInstructions()) : null,
+    finalizedSlot: async () => finalized,
+    reconcile: async (fromSlot, toSlot) => {
+      reconciled.push({ from: fromSlot, to: toSlot });
+      return { events: [], pages: 0, transactionsRead: 0, estimatedCredits: 0 };
+    },
+    writeCheckpoint: async (next) => { checkpoints.push(next); },
+    onBatch: (batch) => { batches.push(batch); },
+    onError: (error) => { errors.push(error); },
+    now: () => new Date('2026-10-19T00:00:00.000Z'),
+    sleep: async () => {},
+    autoReconnect: false
+  });
+
+  await session.start();
+  assert.deepEqual(reconciled, [{ from: item.slot, to: item.slot }]);
+  assert.equal(checkpoints.at(-1)?.committedSlot, item.slot);
+  assert.equal(client.subscriptions.length, 3);
+
+  finalized = item.slot + 1;
+  client.emit({
+    subscription: 1,
+    contextSlot: item.slot + 2,
+    signature: item.signature,
+    slot: item.slot + 1,
+    instructions: [{ programId: PUMP_PROGRAM, instructionName: 'create_v2' }]
+  });
+  await new Promise((resolve) => setImmediate(resolve));
+  await new Promise((resolve) => setImmediate(resolve));
+
+  assert.equal(checkpoints.at(-1)?.committedSlot, item.slot + 1);
+  assert.equal(batches.length, 1);
+  assert.equal(batches[0].events[0].mint, item.expected.mint);
+  assert.deepEqual(errors, []);
+  await session.stop();
+});
+
+test('stream session fails closed when the startup gap exceeds its budget', async () => {
+  const client = new FakeClient();
+  let reconciled = false;
+  const session = new DiscoveryStreamSession(client, {
+    checkpoint: checkpoint(0),
+    verify: async () => null,
+    finalizedSlot: async () => 5_000,
+    reconcile: async () => {
+      reconciled = true;
+      return { events: [], pages: 0, transactionsRead: 0, estimatedCredits: 0 };
+    },
+    writeCheckpoint: async () => {},
+    onBatch: () => {},
+    onError: () => {},
+    maxGapSlots: 100,
+    maxGapCredits: 1_000_000,
+    autoReconnect: false
+  });
+  await assert.rejects(session.start(), /gap exceeds configured budget/);
+  assert.equal(reconciled, false);
+  await session.stop();
+});
+
+test('stream session rejects a changed program schema before connecting', async () => {
+  const client = new FakeClient();
+  const session = new DiscoveryStreamSession(client, {
+    checkpoint: checkpoint(item.slot, 'c'.repeat(64)),
+    verify: async () => null,
+    finalizedSlot: async () => item.slot,
+    reconcile: async () => ({ events: [], pages: 0, transactionsRead: 0, estimatedCredits: 0 }),
+    writeCheckpoint: async () => {},
+    onBatch: () => {},
+    onError: () => {},
+    autoReconnect: false
+  });
+  await assert.rejects(session.start(), /program schema changed/);
+  assert.equal(client.connectCalls, 0);
+});
+
+test('stream session fails closed when a hinted finalized transaction has no discovery event', async () => {
+  const client = new FakeClient();
+  const errors: Error[] = [];
+  const checkpoints: DiscoveryCheckpointV3[] = [];
+  const session = new DiscoveryStreamSession(client, {
+    checkpoint: checkpoint(item.slot),
+    verify: async () => rawTransaction(item.slot + 1),
+    finalizedSlot: async () => item.slot,
+    reconcile: async () => ({ events: [], pages: 0, transactionsRead: 0, estimatedCredits: 0 }),
+    writeCheckpoint: async (next) => { checkpoints.push(next); },
+    onBatch: () => {},
+    onError: (error) => { errors.push(error); },
+    now: () => new Date('2026-10-19T00:00:00.000Z'),
+    sleep: async () => {},
+    autoReconnect: false
+  });
+  await session.start();
+  client.emit({
+    subscription: 1,
+    contextSlot: item.slot + 2,
+    signature: item.signature,
+    slot: item.slot + 1,
+    instructions: [{ programId: PUMP_PROGRAM, instructionName: 'create_v2' }]
+  });
+  await new Promise((resolve) => setImmediate(resolve));
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(errors.length, 1);
+  assert.match(errors[0].message, /hint unverified/);
+  assert.equal(checkpoints.at(-1)?.committedSlot, item.slot);
+  await session.stop();
+});

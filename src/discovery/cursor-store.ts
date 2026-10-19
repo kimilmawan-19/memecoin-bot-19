@@ -13,11 +13,33 @@ type StoredCursorDocument = Readonly<{
   cursors: DiscoveryCursorState;
 }>;
 
+export type DiscoveryProgramSchema = Readonly<{
+  schemaHash: string;
+  requiredInstructions: readonly string[];
+}>;
+
+export type DiscoveryCheckpointV3 = Readonly<{
+  schemaVersion: 3;
+  network: 'solana-mainnet';
+  genesisHash: string;
+  updatedAt: string;
+  committedSlot: number;
+  programs: Readonly<Record<string, DiscoveryProgramSchema>>;
+  legacy: DiscoveryCursorState | null;
+}>;
+
+export type DiscoveryCheckpointRead =
+  | Readonly<{ schemaVersion: 1 | 2; cursors: DiscoveryCursorState }>
+  | DiscoveryCheckpointV3;
+
 const PROGRAMS = new Set([PUMP_PROGRAM, RAYDIUM_CPMM_PROGRAM]);
 const SIGNATURE = /^[1-9A-HJ-NP-Za-km-z]{80,90}$/;
 const DOCUMENT_KEYS = ['cursors', 'genesisHash', 'network', 'schemaVersion', 'updatedAt'];
+const CHECKPOINT_V3_KEYS = [
+  'committedSlot', 'genesisHash', 'legacy', 'network', 'programs', 'schemaVersion', 'updatedAt'
+];
 
-export async function readDiscoveryCursorState(path: string): Promise<DiscoveryCursorState | null> {
+export async function readDiscoveryCheckpoint(path: string): Promise<DiscoveryCheckpointRead | null> {
   let source: string;
   try {
     source = await readFile(path, 'utf8');
@@ -31,30 +53,102 @@ export async function readDiscoveryCursorState(path: string): Promise<DiscoveryC
   } catch {
     throw new Error('Invalid local discovery checkpoint');
   }
-  if (!isRecord(value) || !sameKeys(value, DOCUMENT_KEYS) ||
-      value.network !== 'solana-mainnet' || value.genesisHash !== SOLANA_MAINNET_GENESIS_HASH ||
-      typeof value.updatedAt !== 'string' || !isExactIsoTime(value.updatedAt) || !isRecord(value.cursors)) {
-    throw new Error('Invalid local discovery checkpoint');
-  }
-  const cursors: Record<string, DiscoveryCursorState[string]> = {};
-  if (value.schemaVersion === 1) {
-    for (const [program, cursor] of Object.entries(value.cursors)) {
-      if (!PROGRAMS.has(program) ||
-          (cursor !== null && (typeof cursor !== 'string' || !SIGNATURE.test(cursor)))) {
-        throw new Error('Invalid local discovery checkpoint');
-      }
-      cursors[program] = { cursor, backfill: null };
-    }
-    return cursors;
-  }
-  if (value.schemaVersion !== 2) throw new Error('Invalid local discovery checkpoint');
-  for (const [program, state] of Object.entries(value.cursors)) {
-    if (!PROGRAMS.has(program) || !validStoredProgramCursor(state)) {
+  if (!isRecord(value)) throw new Error('Invalid local discovery checkpoint');
+
+  if (value.schemaVersion === 1 || value.schemaVersion === 2) {
+    if (!sameKeys(value, DOCUMENT_KEYS) ||
+        value.network !== 'solana-mainnet' || value.genesisHash !== SOLANA_MAINNET_GENESIS_HASH ||
+        typeof value.updatedAt !== 'string' || !isExactIsoTime(value.updatedAt) ||
+        !isRecord(value.cursors)) {
       throw new Error('Invalid local discovery checkpoint');
     }
-    cursors[program] = state;
+    const cursors: Record<string, DiscoveryCursorState[string]> = {};
+    if (value.schemaVersion === 1) {
+      for (const [program, cursor] of Object.entries(value.cursors)) {
+        if (!PROGRAMS.has(program) ||
+            (cursor !== null && (typeof cursor !== 'string' || !SIGNATURE.test(cursor)))) {
+          throw new Error('Invalid local discovery checkpoint');
+        }
+        cursors[program] = { cursor, backfill: null };
+      }
+    } else {
+      for (const [program, state] of Object.entries(value.cursors)) {
+        if (!PROGRAMS.has(program) || !validStoredProgramCursor(state)) {
+          throw new Error('Invalid local discovery checkpoint');
+        }
+        cursors[program] = state;
+      }
+    }
+    return { schemaVersion: value.schemaVersion, cursors };
   }
-  return cursors;
+
+  if (value.schemaVersion !== 3) throw new Error('Invalid local discovery checkpoint');
+  if (!sameKeys(value, CHECKPOINT_V3_KEYS) ||
+      value.network !== 'solana-mainnet' || value.genesisHash !== SOLANA_MAINNET_GENESIS_HASH ||
+      typeof value.updatedAt !== 'string' || !isExactIsoTime(value.updatedAt) ||
+      !Number.isSafeInteger(value.committedSlot) || (value.committedSlot as number) < 0 ||
+      !isRecord(value.programs) ||
+      (value.legacy !== null && !isRecord(value.legacy))) {
+    throw new Error('Invalid local discovery checkpoint');
+  }
+  if (!validProgramSchemas(value.programs)) throw new Error('Invalid local discovery checkpoint');
+  let legacy: DiscoveryCursorState | null = null;
+  if (value.legacy !== null) {
+    const cursors: Record<string, DiscoveryCursorState[string]> = {};
+    for (const [program, state] of Object.entries(value.legacy)) {
+      if (!PROGRAMS.has(program) || !validStoredProgramCursor(state)) {
+        throw new Error('Invalid local discovery checkpoint');
+      }
+      cursors[program] = state;
+    }
+    legacy = cursors;
+  }
+  return {
+    schemaVersion: 3,
+    network: 'solana-mainnet',
+    genesisHash: SOLANA_MAINNET_GENESIS_HASH,
+    updatedAt: value.updatedAt,
+    committedSlot: value.committedSlot as number,
+    programs: value.programs as Record<string, DiscoveryProgramSchema>,
+    legacy
+  };
+}
+
+export async function readDiscoveryCursorState(path: string): Promise<DiscoveryCursorState | null> {
+  const checkpoint = await readDiscoveryCheckpoint(path);
+  if (checkpoint === null) return null;
+  if (checkpoint.schemaVersion === 1 || checkpoint.schemaVersion === 2) return checkpoint.cursors;
+  throw new Error('Invalid local discovery checkpoint');
+}
+
+export async function writeDiscoveryCheckpointV3(
+  path: string,
+  checkpoint: DiscoveryCheckpointV3
+): Promise<void> {
+  if (!Number.isFinite(new Date(checkpoint.updatedAt).getTime()) || !isExactIsoTime(checkpoint.updatedAt)) {
+    throw new Error('Invalid discovery checkpoint time');
+  }
+  if (checkpoint.schemaVersion !== 3 || checkpoint.network !== 'solana-mainnet' ||
+      checkpoint.genesisHash !== SOLANA_MAINNET_GENESIS_HASH ||
+      !Number.isSafeInteger(checkpoint.committedSlot) || checkpoint.committedSlot < 0 ||
+      !validProgramSchemas(checkpoint.programs) ||
+      (checkpoint.legacy !== null && !validCursorMap(checkpoint.legacy))) {
+    throw new Error('Invalid discovery checkpoint state');
+  }
+  const previous = await readDiscoveryCheckpoint(path);
+  if (previous && previous.schemaVersion === 3 && checkpoint.committedSlot < previous.committedSlot) {
+    throw new Error('Discovery checkpoint cannot move backwards');
+  }
+  const document: DiscoveryCheckpointV3 = {
+    schemaVersion: 3,
+    network: 'solana-mainnet',
+    genesisHash: SOLANA_MAINNET_GENESIS_HASH,
+    updatedAt: checkpoint.updatedAt,
+    committedSlot: checkpoint.committedSlot,
+    programs: checkpoint.programs,
+    legacy: checkpoint.legacy
+  };
+  await writeJsonAtomic(path, document);
 }
 
 export async function writeDiscoveryCursorState(
@@ -68,6 +162,10 @@ export async function writeDiscoveryCursorState(
       throw new Error('Invalid discovery cursor state');
     }
   }
+  const previous = await readDiscoveryCheckpoint(path);
+  if (previous?.schemaVersion === 3) {
+    throw new Error('Discovery checkpoint schema is newer; legacy poller cannot overwrite it');
+  }
   const document: StoredCursorDocument = {
     schemaVersion: 2,
     network: 'solana-mainnet',
@@ -75,6 +173,10 @@ export async function writeDiscoveryCursorState(
     updatedAt: updatedAt.toISOString(),
     cursors
   };
+  await writeJsonAtomic(path, document);
+}
+
+async function writeJsonAtomic(path: string, document: unknown): Promise<void> {
   const temporaryPath = `${path}.${process.pid}.${randomUUID()}.tmp`;
   let handle: Awaited<ReturnType<typeof open>> | undefined;
   try {
@@ -136,6 +238,27 @@ function validStoredProgramCursor(value: unknown): value is DiscoveryCursorState
       (typeof value.backfill.anchor === 'string' && SIGNATURE.test(value.backfill.anchor))) &&
     typeof value.backfill.before === 'string' && SIGNATURE.test(value.backfill.before) &&
     typeof value.backfill.targetHead === 'string' && SIGNATURE.test(value.backfill.targetHead);
+}
+
+function validCursorMap(value: unknown): value is DiscoveryCursorState {
+  if (!isRecord(value)) return false;
+  return Object.entries(value).every(([program, state]) =>
+    PROGRAMS.has(program) && validStoredProgramCursor(state));
+}
+
+function validProgramSchemas(value: Record<string, unknown>): boolean {
+  return Object.entries(value).every(([program, schema]) =>
+    PROGRAMS.has(program) && validProgramSchema(schema));
+}
+
+function validProgramSchema(value: unknown): value is DiscoveryProgramSchema {
+  if (!isRecord(value) || !sameKeys(value, ['requiredInstructions', 'schemaHash']) ||
+      typeof value.schemaHash !== 'string' || !/^[0-9a-f]{64}$/.test(value.schemaHash) ||
+      !Array.isArray(value.requiredInstructions) ||
+      value.requiredInstructions.length < 1 || value.requiredInstructions.length > 50) return false;
+  return value.requiredInstructions.every((name) =>
+    typeof name === 'string' && name.length >= 1 && name.length <= 64 &&
+    /^[A-Za-z0-9_]+$/.test(name));
 }
 
 function isExactIsoTime(value: string): boolean {

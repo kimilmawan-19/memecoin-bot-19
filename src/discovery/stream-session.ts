@@ -1,0 +1,403 @@
+import { DiscoveryIndex, type DiscoveryBatch, type DiscoveryEvent } from './events.ts';
+import { parseDiscoveryTransaction, PUMP_PROGRAM, PUMPSWAP_PROGRAM, RAYDIUM_CPMM_PROGRAM } from './parse-transaction.ts';
+import { estimateReconcileCredits, type ReconcileResult } from './reconcile.ts';
+import type { DiscoveryCheckpointV3, DiscoveryProgramSchema } from './cursor-store.ts';
+import { SOLANA_MAINNET_GENESIS_HASH } from '../providers/solana/helius-readonly.ts';
+import type {
+  ParsedStreamNotification, ParsedStreamsFilter, ProgramDescription
+} from '../providers/solana/parsed-streams.ts';
+
+export interface StreamClientPort {
+  connect(): Promise<void>;
+  subscribe(filter: ParsedStreamsFilter, program: string): Promise<number>;
+  onNotification(handler: (notification: ParsedStreamNotification) => void): void;
+  onClose(handler: (code: number) => void): void;
+  onFault(handler: (error: Error) => void): void;
+  close(): void;
+  describeProgram(program: string): Promise<ProgramDescription>;
+}
+
+export interface StreamSessionOptions {
+  checkpoint: DiscoveryCheckpointV3 | null;
+  verify: (signature: string) => Promise<unknown | null>;
+  finalizedSlot: () => Promise<number>;
+  reconcile: (fromSlot: number, toSlot: number) => Promise<ReconcileResult>;
+  writeCheckpoint: (checkpoint: DiscoveryCheckpointV3) => Promise<void>;
+  onBatch: (batch: DiscoveryBatch, context: Readonly<{
+    committedSlot: number;
+    observedSlot: number;
+    source: 'live' | 'reconcile';
+  }>) => void | Promise<void>;
+  onError: (error: Error) => void;
+  now?: () => Date;
+  sleep?: (milliseconds: number) => Promise<void>;
+  maxGapSlots?: number;
+  maxGapCredits?: number;
+  pageLimit?: number;
+  indexCapacity?: number;
+  maxVerifyAttempts?: number;
+  autoReconnect?: boolean;
+}
+
+type Hint = Readonly<{
+  signature: string;
+  slot: number;
+  program: string;
+  instructionName: string;
+}>;
+
+const PUMP_REQUIRED = ['create', 'create_v2'] as const;
+const RAYDIUM_REQUIRED = ['initialize', 'initialize_with_permission'] as const;
+const PUMP_OPTIONAL_MIGRATIONS = ['migrate', 'migrate_v2'] as const;
+
+export class DiscoveryStreamSession {
+  private readonly client: StreamClientPort;
+  private readonly options: StreamSessionOptions;
+  private readonly index: DiscoveryIndex;
+  private readonly now: () => Date;
+  private readonly sleep: (milliseconds: number) => Promise<void>;
+  private readonly hints = new Map<string, Hint>();
+  private readonly descriptions = new Map<string, ProgramDescription>();
+  private committedSlot: number;
+  private observedSlot: number;
+  private lastWrittenSlot: number;
+  private connected = false;
+  private paused = true;
+  private draining = false;
+  private stopped = false;
+  private reconnecting = false;
+  private reconnectAttempt = 0;
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private legacy: DiscoveryCheckpointV3['legacy'];
+  private lastCommitAt = 0;
+
+  constructor(client: StreamClientPort, options: StreamSessionOptions) {
+    this.client = client;
+    this.options = options;
+    this.index = new DiscoveryIndex(options.indexCapacity ?? 250_000);
+    this.now = options.now ?? (() => new Date());
+    this.sleep = options.sleep ?? ((milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds)));
+    this.committedSlot = options.checkpoint?.committedSlot ?? 0;
+    this.lastWrittenSlot = this.committedSlot;
+    this.observedSlot = this.committedSlot;
+    this.legacy = options.checkpoint?.legacy ?? null;
+  }
+
+  async start(): Promise<void> {
+    if (this.stopped) throw new Error('Discovery stream already stopped');
+    await this.loadProgramDescriptions();
+    const checkpoint = this.options.checkpoint;
+    if (checkpoint) {
+      this.assertSchemaCompatibility(checkpoint);
+    }
+
+    this.client.onNotification((notification) => this.onNotification(notification));
+    this.client.onClose((code) => this.onClose(code));
+    this.client.onFault((error) => this.fail(error));
+    await this.client.connect();
+    this.connected = true;
+    await this.subscribeAll();
+
+    const head = await this.finalizedSlot();
+    if (!checkpoint) {
+      if (head < this.committedSlot) throw new Error('Invalid finalized slot');
+      this.committedSlot = head;
+      this.observedSlot = head;
+      this.dropHintsThrough(head);
+      await this.commit(true);
+    } else {
+      if (head < this.committedSlot) throw new Error('Invalid finalized slot');
+      await this.reconcileGap(this.committedSlot + 1, head);
+    }
+    await this.commit(true);
+    this.paused = false;
+    await this.drain();
+  }
+
+  async stop(): Promise<void> {
+    this.stopped = true;
+    if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
+    this.reconnectTimer = null;
+    this.client.close();
+  }
+
+  async healthCheck(): Promise<void> {
+    if (this.stopped || this.paused || !this.connected) return;
+    const head = await this.finalizedSlot();
+    if (head < this.committedSlot) throw new Error('Invalid finalized slot');
+    const observed = Math.min(head, this.observedSlot);
+    if (this.hints.size === 0 && observed > this.committedSlot) {
+      this.committedSlot = observed;
+      await this.commit(true);
+    }
+  }
+
+  async reconnect(): Promise<void> {
+    if (this.stopped || this.reconnecting) return;
+    this.reconnecting = true;
+    this.paused = true;
+    try {
+      await this.client.connect();
+      this.connected = true;
+      this.reconnectAttempt = 0;
+      await this.subscribeAll();
+      const head = await this.finalizedSlot();
+      if (head < this.committedSlot) throw new Error('Invalid finalized slot');
+      await this.reconcileGap(this.committedSlot + 1, head);
+      this.paused = false;
+      await this.drain();
+    } finally {
+      this.reconnecting = false;
+    }
+  }
+
+  private async loadProgramDescriptions(): Promise<void> {
+    for (const program of [PUMP_PROGRAM, RAYDIUM_CPMM_PROGRAM]) {
+      const description = await this.client.describeProgram(program);
+      if (description.id !== program) throw new Error('Program description mismatch');
+      this.descriptions.set(program, description);
+    }
+    const pump = this.descriptions.get(PUMP_PROGRAM);
+    const raydium = this.descriptions.get(RAYDIUM_CPMM_PROGRAM);
+    if (!pump || !raydium) throw new Error('Program description missing');
+    for (const name of PUMP_REQUIRED) {
+      if (!pump.instructions.includes(name)) {
+        throw new Error('Parsed Streams filter missing required Pump instruction');
+      }
+    }
+    for (const name of RAYDIUM_REQUIRED) {
+      if (!raydium.instructions.includes(name)) {
+        throw new Error('Parsed Streams filter missing required Raydium instruction');
+      }
+    }
+  }
+
+  private assertSchemaCompatibility(checkpoint: DiscoveryCheckpointV3): void {
+    for (const [program, description] of this.descriptions) {
+      const previous = checkpoint.programs[program];
+      if (previous && previous.schemaHash !== description.schemaHash) {
+        throw new Error('Parsed Streams program schema changed; review required');
+      }
+    }
+  }
+
+  private programSchemas(): Record<string, DiscoveryProgramSchema> {
+    const result: Record<string, DiscoveryProgramSchema> = {};
+    for (const [program, description] of this.descriptions) {
+      result[program] = {
+        schemaHash: description.schemaHash,
+        requiredInstructions: program === PUMP_PROGRAM
+          ? [...PUMP_REQUIRED]
+          : [...RAYDIUM_REQUIRED]
+      };
+    }
+    return result;
+  }
+
+  private async subscribeAll(): Promise<void> {
+    const pump = this.descriptions.get(PUMP_PROGRAM);
+    const raydium = this.descriptions.get(RAYDIUM_CPMM_PROGRAM);
+    if (!pump || !raydium) throw new Error('Program description missing');
+    const migrations = PUMP_OPTIONAL_MIGRATIONS.filter((name) => pump.instructions.includes(name));
+    await this.client.subscribe({
+      programs: [PUMP_PROGRAM],
+      instructionNames: [...PUMP_REQUIRED, ...migrations],
+      includeFailed: false,
+      includeCpi: true
+    }, PUMP_PROGRAM);
+    await this.client.subscribe({
+      programs: [PUMP_PROGRAM],
+      accounts: { include: [PUMPSWAP_PROGRAM] },
+      includeFailed: false,
+      includeCpi: true
+    }, PUMP_PROGRAM);
+    await this.client.subscribe({
+      programs: [RAYDIUM_CPMM_PROGRAM],
+      instructionNames: [...RAYDIUM_REQUIRED],
+      includeFailed: false,
+      includeCpi: true
+    }, RAYDIUM_CPMM_PROGRAM);
+  }
+
+  private onNotification(notification: ParsedStreamNotification): void {
+    if (this.stopped) return;
+    this.observedSlot = Math.max(this.observedSlot, notification.slot);
+    for (const instruction of notification.instructions) {
+      if (instruction.programId !== PUMP_PROGRAM &&
+          instruction.programId !== RAYDIUM_CPMM_PROGRAM) continue;
+      const existing = this.hints.get(notification.signature);
+      if (existing) {
+        if (existing.slot !== notification.slot) {
+          this.fail(new Error('Discovery stream slot mismatch; review required'));
+          return;
+        }
+        continue;
+      }
+      this.hints.set(notification.signature, {
+        signature: notification.signature,
+        slot: notification.slot,
+        program: instruction.programId,
+        instructionName: instruction.instructionName
+      });
+    }
+    if (this.hints.size > 5_000) {
+      this.fail(new Error('Discovery stream buffer limit reached; review required'));
+      return;
+    }
+    if (!this.paused) void this.drain();
+  }
+
+  private async drain(): Promise<void> {
+    if (this.draining || this.stopped || this.paused) return;
+    this.draining = true;
+    try {
+      while (!this.stopped && !this.paused && this.hints.size > 0) {
+        const hint = this.nextHint();
+        if (!hint) break;
+        const raw = await this.verify(hint.signature);
+        if (raw === null) {
+          throw new Error('Discovery transaction unavailable; retry later');
+        }
+        if (!raw || typeof raw !== 'object' || !('slot' in raw) || raw.slot !== hint.slot) {
+          throw new Error('Discovery stream slot mismatch; review required');
+        }
+        const events = parseDiscoveryTransaction(raw, hint.signature);
+        if (events.length === 0) {
+          throw new Error('Discovery stream hint unverified; review required');
+        }
+        const batch = this.index.ingest(events);
+        if (batch.events.length > 0 || batch.candidates.length > 0) {
+          await this.options.onBatch(batch, {
+            committedSlot: this.committedSlot,
+            observedSlot: this.observedSlot,
+            source: 'live'
+          });
+        }
+        this.hints.delete(hint.signature);
+        const pending = this.nextHint();
+        if (!pending || pending.slot > hint.slot) {
+          this.committedSlot = Math.max(this.committedSlot, hint.slot);
+        }
+        await this.commit(false);
+      }
+      if (this.hints.size === 0) await this.commit(true);
+    } catch (error) {
+      this.fail(error);
+    } finally {
+      this.draining = false;
+    }
+  }
+
+  private async verify(signature: string): Promise<unknown | null> {
+    const attempts = this.options.maxVerifyAttempts ?? 5;
+    const delays = [15_000, 30_000, 60_000, 120_000, 300_000];
+    let lastError: unknown = null;
+    for (let attempt = 0; attempt < attempts; attempt++) {
+      try {
+        const raw = await this.options.verify(signature);
+        if (raw) return raw;
+      } catch (error) {
+        lastError = error;
+      }
+      if (attempt + 1 < attempts) await this.sleep(delays[Math.min(attempt, delays.length - 1)]);
+    }
+    if (lastError) throw lastError;
+    return null;
+  }
+
+  private async reconcileGap(fromSlot: number, toSlot: number): Promise<void> {
+    if (fromSlot > toSlot) return;
+    const slots = toSlot - fromSlot + 1;
+    const maxSlots = this.options.maxGapSlots ?? 1_800;
+    const maxCredits = this.options.maxGapCredits ?? 20_000;
+    const estimate = estimateReconcileCredits(slots, 100, this.options.pageLimit ?? 500);
+    if (slots > maxSlots || estimate.credits > maxCredits) {
+      throw new Error('Discovery gap exceeds configured budget; review required');
+    }
+    const result = await this.options.reconcile(fromSlot, toSlot);
+    if (result.events.length > 0) {
+      const batch = this.index.ingest(result.events);
+      await this.options.onBatch(batch, {
+        committedSlot: toSlot,
+        observedSlot: this.observedSlot,
+        source: 'reconcile'
+      });
+    }
+    this.committedSlot = toSlot;
+    this.observedSlot = Math.max(this.observedSlot, toSlot);
+    this.dropHintsThrough(toSlot);
+    await this.commit(true);
+  }
+
+  private dropHintsThrough(slot: number): void {
+    for (const [signature, hint] of this.hints) {
+      if (hint.slot <= slot) this.hints.delete(signature);
+    }
+  }
+
+  private nextHint(): Hint | null {
+    let next: Hint | null = null;
+    for (const hint of this.hints.values()) {
+      if (!next || hint.slot < next.slot ||
+          (hint.slot === next.slot && hint.signature < next.signature)) {
+        next = hint;
+      }
+    }
+    return next;
+  }
+
+  private async commit(force: boolean): Promise<void> {
+    if (this.stopped) return;
+    if (!force && this.committedSlot <= this.lastWrittenSlot) return;
+    const timestamp = this.now().getTime();
+    if (!force && timestamp - this.lastCommitAt < 1_000) return;
+    const checkpoint: DiscoveryCheckpointV3 = {
+      schemaVersion: 3,
+      network: 'solana-mainnet',
+      genesisHash: SOLANA_MAINNET_GENESIS_HASH,
+      updatedAt: this.now().toISOString(),
+      committedSlot: this.committedSlot,
+      programs: this.programSchemas(),
+      legacy: this.legacy
+    };
+    await this.options.writeCheckpoint(checkpoint);
+    this.lastWrittenSlot = this.committedSlot;
+    this.lastCommitAt = timestamp;
+  }
+
+  private async finalizedSlot(): Promise<number> {
+    const slot = await this.options.finalizedSlot();
+    if (!Number.isSafeInteger(slot) || slot < 0) throw new Error('Invalid finalized slot');
+    return slot;
+  }
+
+  private onClose(code: number): void {
+    if (this.stopped) return;
+    this.connected = false;
+    this.paused = true;
+    if (this.options.autoReconnect === false) {
+      this.fail(new Error('Parsed Streams disconnected'));
+      return;
+    }
+    this.scheduleReconnect();
+  }
+
+  private scheduleReconnect(): void {
+    if (this.stopped || this.reconnectTimer) return;
+    const delay = Math.min(1_000 * 2 ** this.reconnectAttempt, 30_000);
+    this.reconnectAttempt++;
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      this.reconnect().catch((error: unknown) => this.fail(error));
+    }, delay);
+  }
+
+  private fail(error: unknown): void {
+    if (this.stopped) return;
+    this.stopped = true;
+    if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
+    this.reconnectTimer = null;
+    this.client.close();
+    this.options.onError(error instanceof Error ? error : new Error('Discovery stream failed'));
+  }
+}

@@ -35,7 +35,7 @@ GMGN Agent API Free dipilih sebagai **provider intelijen tambahan**, bukan syara
 
 ## Phase 4
 
-`src/discovery/` mengenali event token baru Pump, migrasi PumpSwap, dan pool Raydium CPMM dari transaksi Solana yang sudah `finalized`. `src/providers/solana/discovery-rpc.ts` menyediakan dua metode RPC baca-saja. Polling harus dipanggil secara eksplisit dan menyimpan checkpoint lokal dengan pagination/backfill bertahap. CLI siklus utama belum memakai discovery jaringan dan tetap `SKIP`. Rincian aliran, sumber IDL, dan batasannya ada di [catatan Phase 4](docs/phase-4-discovery.md).
+`src/discovery/` mengenali event token baru Pump, migrasi PumpSwap, dan pool Raydium CPMM dari transaksi Solana yang sudah `finalized`. `src/providers/solana/discovery-rpc.ts` menyediakan dua metode RPC baca-saja. Polling eksplisit tetap tersedia sebagai jalur legacy dengan checkpoint lokal dan pagination/backfill bertahap. Untuk discovery kontinu, gunakan Helius Parsed Streams sebagai petunjuk berfilter dan verifikasi setiap signature dengan `getTransaction` finalized; gap dan backfill memakai `getTransactionsForAddress` mode `full`. CLI siklus utama belum memakai discovery jaringan dan tetap `SKIP`. Rincian aliran, sumber IDL, batasan, dan perintah baru ada di [catatan Phase 4](docs/phase-4-discovery.md).
 
 ## Phase 5
 
@@ -61,10 +61,29 @@ Enam temuan audit telah dipatch pada alur simulasi. Lihat [catatan patch](docs/p
 
 `pnpm helius:readonly` memeriksa identitas Mainnet, slot finalized, lalu memindai paling banyak lima signature finalized terbaru untuk Pump dan Raydium CPMM. Event yang berhasil diparse melewati risk gate lokal dengan fakta risiko `UNKNOWN`, sehingga hasilnya tetap `SKIP`. Perintah ini tidak menyimpan ledger, menandatangani, atau mengirim transaksi; ini pemeriksaan satu kali, bukan polling kontinu. Di Windows, jalankan `./scripts/run-helius-readonly.ps1` dari root repo; kunci tersimpan akan dipakai otomatis, atau diminta lewat prompt tersembunyi jika belum disimpan.
 
-Untuk polling bertahap yang dapat dilanjutkan setelah proses ditutup, jalankan `pnpm helius:poll` atau `scripts/run-helius-poll.ps1` di Windows. Pemanggilan pertama menyimpan head finalized sebagai checkpoint tanpa backfill; bila backlog melebihi batas, output menandai `checkpoint: backfilling` dan tiap pemanggilan memproses paling banyak 50 signature per program sebelum menyimpan posisi lanjutannya. Jalankan lagi secara berkala; ini bukan service latar belakang. Checkpoint lokal berada di `data/helius-discovery-cursors.json`, diabaikan Git, dan tidak berisi API key. Bila RPC sudah tidak dapat menemukan titik acuan lama, poller berhenti dengan aman tanpa memajukan checkpoint. Jika proses terhenti paksa, periksa bahwa tidak ada poll yang berjalan sebelum menghapus file lock `data/helius-discovery-cursors.json.lock`. Semua kandidat tetap `SKIP` selama fakta risiko belum tersedia, dan perintah ini tidak pernah menandatangani atau mengirim transaksi.
+Jalur discovery kontinu yang disarankan memakai Helius Parsed Streams. Pertama, tutup riwayat lama dengan backfill borongan:
+
+```sh
+pnpm helius:reconcile --dry-run
+pnpm helius:reconcile
+```
+
+`helius:reconcile` membaca checkpoint lama, menghitung rentang slot, menampilkan estimasi halaman/kredit pada `--dry-run`, lalu memakai `getTransactionsForAddress` mode `full` dengan filter slot finalized. Perintah ini menolak rentang yang melewati `--max-slots` atau `--max-credits`, dan hanya menulis checkpoint v3 setelah seluruh halaman berhasil diparse. Checkpoint v2 tidak diubah jika reconcile gagal. Di Windows gunakan `./scripts/run-helius-reconcile.ps1` (tambahkan `-DryRun` untuk pratinjau).
+
+Setelah reconcile selesai, jalankan:
+
+```sh
+pnpm helius:stream
+```
+
+Stream berlangganan ke Pump `create`/`create_v2`/migrasi dan Raydium CPMM `initialize`/`initialize_with_permission` melalui Parsed Streams. Setiap notifikasi hanya dianggap petunjuk: signature diverifikasi ulang dengan `getTransaction` finalized dan `parseDiscoveryTransaction` (discriminator + posisi akun). Stream hanya menerima commitment `confirmed`, jadi notifikasi tidak pernah menjadi bukti. Jika koneksi putus, stream merekonsiliasi rentang slot yang terlewat; bila gap melebihi `--max-gap-slots` atau `--max-gap-credits`, proses berhenti dengan `GAP_BLOCKED` dan checkpoint tidak maju. Di Windows gunakan `./scripts/run-helius-stream.ps1`. Biaya yang perlu diperhitungkan: Parsed Streams 1 kredit per event, `getTransaction` 1 kredit per signature, dan `getTransactionsForAddress` 10 kredit per 100 transaksi full (minimum 10).
+
+API key hanya dibuka di memori, tidak masuk checkpoint, dan tidak dicetak. Signature lengkap tidak dicetak; diagnostik hanya memakai prefix delapan karakter. Perintah ini tetap read-only dan tidak pernah menandatangani atau mengirim transaksi.
+
+Jalur polling lama tetap tersedia untuk replay/offline, tetapi tidak disarankan untuk discovery kontinu. Untuk polling bertahap yang dapat dilanjutkan setelah proses ditutup, jalankan `pnpm helius:poll` atau `scripts/run-helius-poll.ps1` di Windows. Pemanggilan pertama menyimpan head finalized sebagai checkpoint tanpa backfill; bila backlog melebihi batas, output menandai `checkpoint: backfilling` dan tiap pemanggilan memproses paling banyak 50 signature per program sebelum menyimpan posisi lanjutannya. Jalankan lagi secara berkala; ini bukan service latar belakang. Checkpoint lokal berada di `data/helius-discovery-cursors.json`, diabaikan Git, dan tidak berisi API key. Bila RPC sudah tidak dapat menemukan titik acuan lama, poller berhenti dengan aman tanpa memajukan checkpoint. Jika proses terhenti paksa, periksa bahwa tidak ada poll yang berjalan sebelum menghapus file lock `data/helius-discovery-cursors.json.lock`. Semua kandidat tetap `SKIP` selama fakta risiko belum tersedia, dan perintah ini tidak pernah menandatangani atau mengirim transaksi.
 
 Setiap hasil poll memuat `progress` per sumber (`pumpfun`, `raydium-cpmm`): `backfilling`, `newestSlot`/`oldestSlot` dari signature yang diproses, dan `anchorSlot` sebagai titik akhir backfill. Backfill yang sehat menurunkan `oldestSlot` di setiap poll menuju `anchorSlot`; selisih keduanya adalah sisa jarak dalam slot. Jika selama backfill yang sama `newestSlot` sebuah poll lebih tinggi dari `oldestSlot` poll sebelumnya, provider tidak mengikuti `before`. Jika halaman sudah lebih tua dari `anchorSlot` tanpa memuat anchor, poll gagal dengan `Discovery backfill passed its anchor; review required` dan checkpoint tidak maju.
 
 Di Windows, simpan kunci satu kali dengan `./scripts/save-helius-key.ps1` dari root repo. Kunci disimpan terenkripsi memakai DPAPI untuk akun Windows saat ini di `%LOCALAPPDATA%\MemecoinBot\helius-api-key.dpapi`; tidak ada kunci plaintext yang ditulis ke repo. Setelah itu skrip Helius memakainya otomatis. Untuk meminta input manual lagi, hapus cache dengan `./scripts/remove-helius-key.ps1`.
 
-Untuk menjalankan backfill berulang otomatis dari PowerShell, jalankan `./scripts/run-helius-backfill.ps1`. Default-nya maksimal 20 poll dengan jeda 30 detik, berhenti saat checkpoint bukan `backfilling`, dan mencoba kembali `Discovery RPC unavailable` maksimal dua kali dengan jeda 60 detik. Batas dapat diatur dengan `-MaxRuns` (1–60), `-DelaySeconds` (10–300), dan `-RpcRetries` (0–5). Jika batas tercapai atau terjadi error lain, checkpoint tetap dapat dilanjutkan dengan menjalankan skrip lagi.
+`./scripts/run-helius-backfill.ps1` adalah jalur legacy dan sekarang menampilkan peringatan deprecation. Default-nya maksimal 20 poll dengan jeda 30 detik, berhenti saat checkpoint bukan `backfilling`, dan mencoba kembali `Discovery RPC unavailable` maksimal dua kali dengan jeda 60 detik. Batas dapat diatur dengan `-MaxRuns` (1–60), `-DelaySeconds` (10–300), dan `-RpcRetries` (0–5). Untuk backfill baru gunakan `helius:reconcile`; untuk discovery kontinu gunakan `helius:stream`.

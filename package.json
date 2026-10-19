@@ -9,6 +9,8 @@
     "cycle": "node src/cli.ts",
     "helius:readonly": "node src/helius-readonly.ts",
     "helius:poll": "node src/helius-poll.ts",
+    "helius:reconcile": "node src/helius-reconcile.ts",
+    "helius:stream": "node src/helius-stream.ts",
     "test": "node --test tests/*.test.ts",
     "typecheck": "tsc -p tsconfig.json"
   },

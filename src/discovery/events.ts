@@ -19,14 +19,22 @@ export type DiscoveryBatch = Readonly<{
 export class DiscoveryIndex {
   private readonly candidates = new Map<string, TokenCandidate>();
   private readonly seen = new Set<string>();
+  private readonly capacity: number;
+
+  constructor(capacity = 10_000) {
+    if (!Number.isInteger(capacity) || capacity < 1 || capacity > 1_000_000) {
+      throw new Error('Invalid discovery index capacity');
+    }
+    this.capacity = capacity;
+  }
 
   ingest(events: readonly DiscoveryEvent[]): DiscoveryBatch {
     const unique = new Set(events.map((event) => event.evidenceId));
     const newIds = new Set([...unique].filter((id) => !this.seen.has(id)));
     const newMints = new Set(events.filter((event) => newIds.has(event.evidenceId))
       .map((event) => event.mint).filter((mint) => !this.candidates.has(mint)));
-    if (this.seen.size + newIds.size > 10_000 ||
-        this.candidates.size + newMints.size > 10_000) {
+    if (this.seen.size + newIds.size > this.capacity ||
+        this.candidates.size + newMints.size > this.capacity) {
       throw new Error('Discovery index capacity reached');
     }
     const accepted: DiscoveryEvent[] = [];
