@@ -72,6 +72,7 @@ const SAFE_FAILURES = new Set([
   'Invalid --max-credits value',
   'Invalid --page-limit value',
   'Invalid --tx-per-slot value',
+  'Invalid --state-path value',
   'Invalid --max-gap-slots value',
   'Invalid --max-gap-credits value',
   'Invalid --audit-interval-minutes value',

@@ -10,8 +10,7 @@ import { DiscoveryStreamSession } from './discovery/stream-session.ts';
 import { HeliusReadOnlyClient, SOLANA_MAINNET_GENESIS_HASH } from './providers/solana/helius-readonly.ts';
 import { HeliusParsedStreamsClient } from './providers/solana/parsed-streams.ts';
 
-const statePath = fileURLToPath(new URL('../data/helius-discovery-cursors.json', import.meta.url));
-const lockPath = `${statePath}.lock`;
+const defaultStatePath = fileURLToPath(new URL('../data/helius-discovery-cursors.json', import.meta.url));
 
 type Arguments = Readonly<{
   maxGapSlots: number;
@@ -21,6 +20,7 @@ type Arguments = Readonly<{
   auditSlots: number;
   auditLagSlots: number;
   auditMaxCredits: number;
+  statePath: string | null;
 }>;
 
 let failureStage = 'starting';
@@ -37,6 +37,8 @@ async function main(): Promise<void> {
 
   const rpc = new HeliusReadOnlyClient(apiKey);
   const streams = new HeliusParsedStreamsClient(apiKey);
+  const statePath = args.statePath ?? defaultStatePath;
+  const lockPath = `${statePath}.lock`;
   let session: DiscoveryStreamSession | null = null;
   let stopRequested = false;
   let resolveDone!: () => void;
@@ -175,6 +177,7 @@ function parseArguments(argv: readonly string[]): Arguments {
   let auditSlots = 100;
   let auditLagSlots = 32;
   let auditMaxCredits = 5_000;
+  let statePath: string | null = null;
   for (let index = 0; index < argv.length; index++) {
     const argument = argv[index];
     if (argument === '--max-gap-slots') {
@@ -191,6 +194,8 @@ function parseArguments(argv: readonly string[]): Arguments {
       auditLagSlots = parseInteger(argv[++index], '--audit-lag-slots');
     } else if (argument === '--audit-max-credits') {
       auditMaxCredits = parseInteger(argv[++index], '--audit-max-credits');
+    } else if (argument === '--state-path') {
+      statePath = parsePath(argv[++index]);
     } else {
       throw new Error('Invalid stream command arguments');
     }
@@ -206,7 +211,7 @@ function parseArguments(argv: readonly string[]): Arguments {
   }
   return {
     maxGapSlots, maxGapCredits, pageLimit,
-    auditIntervalMinutes, auditSlots, auditLagSlots, auditMaxCredits
+    auditIntervalMinutes, auditSlots, auditLagSlots, auditMaxCredits, statePath
   };
 }
 
@@ -215,6 +220,13 @@ function parseInteger(value: string | undefined, name: string): number {
   const parsed = Number(value);
   if (!Number.isSafeInteger(parsed) || parsed < 0) throw new Error(`Invalid ${name} value`);
   return parsed;
+}
+
+function parsePath(value: string | undefined): string {
+  if (!value || value.length > 1_024 || /[\x00-\x1f]/.test(value) || !/\.json$/i.test(value)) {
+    throw new Error('Invalid --state-path value');
+  }
+  return value;
 }
 
 function safety(): Readonly<{ readOnly: true; signingEnabled: false; transactionsSubmitted: 0 }> {

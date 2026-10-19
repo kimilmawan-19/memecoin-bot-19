@@ -12,7 +12,8 @@ param(
   [ValidateRange(0, 10000)]
   [int]$AuditLagSlots = 32,
   [ValidateRange(1, 1000000)]
-  [int]$AuditMaxCredits = 5000
+  [int]$AuditMaxCredits = 5000,
+  [string]$StatePath = ''
 )
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
@@ -40,14 +41,18 @@ try {
   $secretPointer = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($secret)
   $env:HELIUS_API_KEY = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($secretPointer)
 
-  & node src/helius-stream.ts `
-    --max-gap-slots $MaxGapSlots `
-    --max-gap-credits $MaxGapCredits `
-    --page-limit $PageLimit `
-    --audit-interval-minutes $AuditIntervalMinutes `
-    --audit-slots $AuditSlots `
-    --audit-lag-slots $AuditLagSlots `
-    --audit-max-credits $AuditMaxCredits
+  $arguments = @(
+    'src/helius-stream.ts',
+    '--max-gap-slots', $MaxGapSlots,
+    '--max-gap-credits', $MaxGapCredits,
+    '--page-limit', $PageLimit,
+    '--audit-interval-minutes', $AuditIntervalMinutes,
+    '--audit-slots', $AuditSlots,
+    '--audit-lag-slots', $AuditLagSlots,
+    '--audit-max-credits', $AuditMaxCredits
+  )
+  if ($StatePath) { $arguments += @('--state-path', $StatePath) }
+  & node @arguments
   $exitCode = $LASTEXITCODE
 } finally {
   if ($secretPointer -ne [IntPtr]::Zero) {

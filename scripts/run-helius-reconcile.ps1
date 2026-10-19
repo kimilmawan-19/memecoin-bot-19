@@ -5,7 +5,8 @@ param(
   [ValidateRange(1, 100000000)]
   [int]$MaxCredits = 100000,
   [ValidateRange(1, 1000)]
-  [int]$PageLimit = 500
+  [int]$PageLimit = 500,
+  [string]$StatePath = ''
 )
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
@@ -40,6 +41,7 @@ try {
     '--page-limit', $PageLimit
   )
   if ($DryRun) { $arguments += '--dry-run' }
+  if ($StatePath) { $arguments += @('--state-path', $StatePath) }
   & node @arguments
   $exitCode = $LASTEXITCODE
 } finally {

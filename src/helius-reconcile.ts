@@ -11,8 +11,7 @@ import { PUMP_PROGRAM, RAYDIUM_CPMM_PROGRAM } from './discovery/parse-transactio
 import { estimateReconcileCredits, reconcileSlotRange } from './discovery/reconcile.ts';
 import { HeliusReadOnlyClient, SOLANA_MAINNET_GENESIS_HASH } from './providers/solana/helius-readonly.ts';
 
-const statePath = fileURLToPath(new URL('../data/helius-discovery-cursors.json', import.meta.url));
-const lockPath = `${statePath}.lock`;
+const defaultStatePath = fileURLToPath(new URL('../data/helius-discovery-cursors.json', import.meta.url));
 const SIGNATURE = /^[1-9A-HJ-NP-Za-km-z]{80,90}$/;
 
 type Arguments = Readonly<{
@@ -23,6 +22,7 @@ type Arguments = Readonly<{
   maxCredits: number;
   pageLimit: number;
   transactionsPerSlot: number;
+  statePath: string | null;
 }>;
 
 let failureStage = 'starting';
@@ -37,6 +37,8 @@ async function main(): Promise<void> {
     return;
   }
   const client = new HeliusReadOnlyClient(apiKey);
+  const statePath = args.statePath ?? defaultStatePath;
+  const lockPath = `${statePath}.lock`;
   failureStage = 'acquiring local reconciliation lock';
   await withDiscoveryCursorLock(lockPath, async () => {
     failureStage = 'reading local checkpoint';
@@ -136,6 +138,7 @@ function parseArguments(argv: readonly string[]): Arguments {
   let maxCredits = 100_000;
   let pageLimit = 500;
   let transactionsPerSlot = 100;
+  let statePath: string | null = null;
   for (let index = 0; index < argv.length; index++) {
     const argument = argv[index];
     if (argument === '--dry-run') {
@@ -152,6 +155,8 @@ function parseArguments(argv: readonly string[]): Arguments {
       pageLimit = parseInteger(argv[++index], '--page-limit');
     } else if (argument === '--tx-per-slot') {
       transactionsPerSlot = parseInteger(argv[++index], '--tx-per-slot');
+    } else if (argument === '--state-path') {
+      statePath = parsePath(argv[++index]);
     } else {
       throw new Error('Invalid reconcile command arguments');
     }
@@ -160,7 +165,9 @@ function parseArguments(argv: readonly string[]): Arguments {
       pageLimit < 1 || pageLimit > 1_000 || transactionsPerSlot < 1 || transactionsPerSlot > 1_000_000) {
     throw new Error('Invalid reconcile command arguments');
   }
-  return { dryRun, fromSlot, toSlot, maxSlots, maxCredits, pageLimit, transactionsPerSlot };
+  return {
+    dryRun, fromSlot, toSlot, maxSlots, maxCredits, pageLimit, transactionsPerSlot, statePath
+  };
 }
 
 function parseInteger(value: string | undefined, name: string): number {
@@ -168,6 +175,13 @@ function parseInteger(value: string | undefined, name: string): number {
   const parsed = Number(value);
   if (!Number.isSafeInteger(parsed) || parsed < 0) throw new Error(`Invalid ${name} value`);
   return parsed;
+}
+
+function parsePath(value: string | undefined): string {
+  if (!value || value.length > 1_024 || /[\x00-\x1f]/.test(value) || !/\.json$/i.test(value)) {
+    throw new Error('Invalid --state-path value');
+  }
+  return value;
 }
 
 async function resolveRange(

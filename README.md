@@ -68,7 +68,7 @@ pnpm helius:reconcile --dry-run
 pnpm helius:reconcile
 ```
 
-`helius:reconcile` membaca checkpoint lama, menghitung rentang slot, menampilkan estimasi halaman/kredit pada `--dry-run`, lalu memakai `getTransactionsForAddress` mode `full` dengan filter slot finalized. Perintah ini menolak rentang yang melewati `--max-slots` atau `--max-credits`, dan hanya menulis checkpoint v3 setelah seluruh halaman berhasil diparse. Checkpoint v2 tidak diubah jika reconcile gagal. Di Windows gunakan `./scripts/run-helius-reconcile.ps1` (tambahkan `-DryRun` untuk pratinjau).
+`helius:reconcile` membaca checkpoint lama, menghitung rentang slot, menampilkan estimasi halaman/kredit pada `--dry-run`, lalu memakai `getTransactionsForAddress` mode `full` dengan filter slot finalized. Perintah ini menolak rentang yang melewati `--max-slots` atau `--max-credits`, dan hanya menulis checkpoint v3 setelah seluruh halaman berhasil diparse. Checkpoint v2 tidak diubah jika reconcile gagal. Di Windows gunakan `./scripts/run-helius-reconcile.ps1` (tambahkan `-DryRun` untuk pratinjau). Jika kode dijalankan dari worktree sementara, arahkan checkpoint ke file repo utama dengan `--state-path "D:\path\ke\repo\data\helius-discovery-cursors.json"` atau `-StatePath` pada skrip PowerShell.
 
 Setelah reconcile selesai, jalankan:
 
