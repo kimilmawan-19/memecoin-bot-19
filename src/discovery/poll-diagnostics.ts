@@ -74,6 +74,10 @@ const SAFE_FAILURES = new Set([
   'Invalid --tx-per-slot value',
   'Invalid --max-gap-slots value',
   'Invalid --max-gap-credits value',
+  'Invalid --audit-interval-minutes value',
+  'Invalid --audit-slots value',
+  'Invalid --audit-lag-slots value',
+  'Invalid --audit-max-credits value',
   'Invalid transactions-for-address query',
   'Transactions-for-address unavailable',
   'Transactions-for-address response too large',
@@ -109,7 +113,10 @@ const SAFE_FAILURES = new Set([
   'Discovery stream hint unverified; review required',
   'Discovery stream buffer limit reached; review required',
   'Discovery stream health check failed',
+  'Discovery stream audit failed',
   'Discovery stream already stopped',
+  'Invalid discovery audit range',
+  'Parsed Streams audit mismatch; review required',
   'Invalid finalized slot'
 ]);
 

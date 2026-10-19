@@ -17,6 +17,13 @@ export interface StreamClientPort {
   describeProgram(program: string): Promise<ProgramDescription>;
 }
 
+export type StreamAuditResult = Readonly<{
+  fromSlot: number;
+  toSlot: number;
+  events: number;
+  observed: number;
+}>;
+
 export interface StreamSessionOptions {
   checkpoint: DiscoveryCheckpointV3 | null;
   verify: (signature: string) => Promise<unknown | null>;
@@ -29,6 +36,8 @@ export interface StreamSessionOptions {
     source: 'live' | 'reconcile';
   }>) => void | Promise<void>;
   onError: (error: Error) => void;
+  auditReconcile?: (fromSlot: number, toSlot: number) => Promise<ReconcileResult>;
+  onAudit?: (result: StreamAuditResult) => void | Promise<void>;
   now?: () => Date;
   sleep?: (milliseconds: number) => Promise<void>;
   maxGapSlots?: number;
@@ -36,6 +45,8 @@ export interface StreamSessionOptions {
   pageLimit?: number;
   indexCapacity?: number;
   maxVerifyAttempts?: number;
+  auditSlots?: number;
+  auditLagSlots?: number;
   autoReconnect?: boolean;
 }
 
@@ -58,6 +69,9 @@ export class DiscoveryStreamSession {
   private readonly sleep: (milliseconds: number) => Promise<void>;
   private readonly hints = new Map<string, Hint>();
   private readonly descriptions = new Map<string, ProgramDescription>();
+  private readonly observedEvents = new Map<string, Readonly<{ slot: number }>>();
+  private readonly auditSlots: number;
+  private readonly auditLagSlots: number;
   private committedSlot: number;
   private observedSlot: number;
   private lastWrittenSlot: number;
@@ -77,6 +91,12 @@ export class DiscoveryStreamSession {
     this.index = new DiscoveryIndex(options.indexCapacity ?? 250_000);
     this.now = options.now ?? (() => new Date());
     this.sleep = options.sleep ?? ((milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds)));
+    this.auditSlots = options.auditSlots ?? 100;
+    this.auditLagSlots = options.auditLagSlots ?? 32;
+    if (!Number.isInteger(this.auditSlots) || this.auditSlots < 1 || this.auditSlots > 10_000 ||
+        !Number.isInteger(this.auditLagSlots) || this.auditLagSlots < 0 || this.auditLagSlots > 10_000) {
+      throw new Error('Invalid discovery audit range');
+    }
     this.committedSlot = options.checkpoint?.committedSlot ?? 0;
     this.lastWrittenSlot = this.committedSlot;
     this.observedSlot = this.committedSlot;
@@ -130,6 +150,38 @@ export class DiscoveryStreamSession {
       this.committedSlot = observed;
       await this.commit(true);
     }
+  }
+
+  async auditRecent(): Promise<StreamAuditResult | null> {
+    if (this.stopped || this.paused || !this.connected) return null;
+    const head = await this.finalizedSlot();
+    const toSlot = head - this.auditLagSlots;
+    if (toSlot < 0 || this.committedSlot < toSlot) return null;
+    const fromSlot = Math.max(0, toSlot - this.auditSlots + 1);
+    const result = await (this.options.auditReconcile ?? this.options.reconcile)(fromSlot, toSlot);
+    const expected = new Set(result.events.map((event) => event.evidenceId));
+    const observed = new Set<string>();
+    for (const [evidenceId, event] of this.observedEvents) {
+      if (event.slot >= fromSlot && event.slot <= toSlot) observed.add(evidenceId);
+    }
+    for (const evidenceId of expected) {
+      if (!observed.has(evidenceId)) {
+        throw new Error('Parsed Streams audit mismatch; review required');
+      }
+    }
+    for (const evidenceId of observed) {
+      if (!expected.has(evidenceId)) {
+        throw new Error('Parsed Streams audit mismatch; review required');
+      }
+    }
+    const audit: StreamAuditResult = {
+      fromSlot,
+      toSlot,
+      events: expected.size,
+      observed: observed.size
+    };
+    await this.options.onAudit?.(audit);
+    return audit;
   }
 
   async reconnect(): Promise<void> {
@@ -265,6 +317,7 @@ export class DiscoveryStreamSession {
         if (events.length === 0) {
           throw new Error('Discovery stream hint unverified; review required');
         }
+        this.recordObserved(events);
         const batch = this.index.ingest(events);
         if (batch.events.length > 0 || batch.candidates.length > 0) {
           await this.options.onBatch(batch, {
@@ -315,6 +368,7 @@ export class DiscoveryStreamSession {
       throw new Error('Discovery gap exceeds configured budget; review required');
     }
     const result = await this.options.reconcile(fromSlot, toSlot);
+    this.recordObserved(result.events);
     if (result.events.length > 0) {
       const batch = this.index.ingest(result.events);
       await this.options.onBatch(batch, {
@@ -344,6 +398,17 @@ export class DiscoveryStreamSession {
       }
     }
     return next;
+  }
+
+  private recordObserved(events: readonly DiscoveryEvent[]): void {
+    for (const event of events) {
+      this.observedEvents.set(event.evidenceId, { slot: event.slot });
+    }
+    const retention = Math.max(10_000, this.auditSlots * 4);
+    const cutoff = Math.max(0, this.observedSlot - retention);
+    for (const [evidenceId, event] of this.observedEvents) {
+      if (event.slot < cutoff) this.observedEvents.delete(evidenceId);
+    }
   }
 
   private async commit(force: boolean): Promise<void> {

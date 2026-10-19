@@ -17,6 +17,10 @@ type Arguments = Readonly<{
   maxGapSlots: number;
   maxGapCredits: number;
   pageLimit: number;
+  auditIntervalMinutes: number;
+  auditSlots: number;
+  auditLagSlots: number;
+  auditMaxCredits: number;
 }>;
 
 let failureStage = 'starting';
@@ -76,6 +80,23 @@ async function main(): Promise<void> {
       maxGapSlots: args.maxGapSlots,
       maxGapCredits: args.maxGapCredits,
       pageLimit: args.pageLimit,
+      auditSlots: args.auditSlots,
+      auditLagSlots: args.auditLagSlots,
+      auditReconcile: (fromSlot, toSlot) => reconcileSlotRange(rpc, fromSlot, toSlot, {
+        pageLimit: args.pageLimit,
+        maxCredits: args.auditMaxCredits
+      }),
+      onAudit: async (audit) => {
+        await writeOutput({
+          mode: 'audit',
+          network: 'solana-mainnet',
+          fromSlot: audit.fromSlot,
+          toSlot: audit.toSlot,
+          events: audit.events,
+          observed: audit.observed,
+          safety: safety()
+        });
+      },
       verify: (signature) => rpc.discovery.transaction(signature),
       finalizedSlot: () => rpc.finalizedSlot(),
       reconcile: (fromSlot, toSlot) => reconcileSlotRange(rpc, fromSlot, toSlot, {
@@ -128,12 +149,19 @@ async function main(): Promise<void> {
         rejectDone(error instanceof Error ? error : new Error('Discovery stream health check failed'));
       });
     }, 5 * 60_000);
+    const audit = setInterval(() => {
+      session?.auditRecent().catch((error: unknown) => {
+        void session?.stop();
+        rejectDone(error instanceof Error ? error : new Error('Discovery stream audit failed'));
+      });
+    }, args.auditIntervalMinutes * 60_000);
 
     try {
       await session.start();
       await done;
     } finally {
       clearInterval(health);
+      clearInterval(audit);
       await session.stop();
     }
   });
@@ -143,6 +171,10 @@ function parseArguments(argv: readonly string[]): Arguments {
   let maxGapSlots = 1_800;
   let maxGapCredits = 20_000;
   let pageLimit = 500;
+  let auditIntervalMinutes = 1_440;
+  let auditSlots = 100;
+  let auditLagSlots = 32;
+  let auditMaxCredits = 5_000;
   for (let index = 0; index < argv.length; index++) {
     const argument = argv[index];
     if (argument === '--max-gap-slots') {
@@ -151,16 +183,31 @@ function parseArguments(argv: readonly string[]): Arguments {
       maxGapCredits = parseInteger(argv[++index], '--max-gap-credits');
     } else if (argument === '--page-limit') {
       pageLimit = parseInteger(argv[++index], '--page-limit');
+    } else if (argument === '--audit-interval-minutes') {
+      auditIntervalMinutes = parseInteger(argv[++index], '--audit-interval-minutes');
+    } else if (argument === '--audit-slots') {
+      auditSlots = parseInteger(argv[++index], '--audit-slots');
+    } else if (argument === '--audit-lag-slots') {
+      auditLagSlots = parseInteger(argv[++index], '--audit-lag-slots');
+    } else if (argument === '--audit-max-credits') {
+      auditMaxCredits = parseInteger(argv[++index], '--audit-max-credits');
     } else {
       throw new Error('Invalid stream command arguments');
     }
   }
   if (maxGapSlots < 1 || maxGapSlots > 10_000_000 ||
       maxGapCredits < 1 || maxGapCredits > 100_000_000 ||
-      pageLimit < 1 || pageLimit > 1_000) {
+      pageLimit < 1 || pageLimit > 1_000 ||
+      auditIntervalMinutes < 1 || auditIntervalMinutes > 10_080 ||
+      auditSlots < 1 || auditSlots > 10_000 ||
+      auditLagSlots < 0 || auditLagSlots > 10_000 ||
+      auditMaxCredits < 1 || auditMaxCredits > 1_000_000) {
     throw new Error('Invalid stream command arguments');
   }
-  return { maxGapSlots, maxGapCredits, pageLimit };
+  return {
+    maxGapSlots, maxGapCredits, pageLimit,
+    auditIntervalMinutes, auditSlots, auditLagSlots, auditMaxCredits
+  };
 }
 
 function parseInteger(value: string | undefined, name: string): number {

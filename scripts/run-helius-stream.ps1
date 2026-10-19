@@ -4,7 +4,15 @@ param(
   [ValidateRange(1, 100000000)]
   [int]$MaxGapCredits = 20000,
   [ValidateRange(1, 1000)]
-  [int]$PageLimit = 500
+  [int]$PageLimit = 500,
+  [ValidateRange(1, 10080)]
+  [int]$AuditIntervalMinutes = 1440,
+  [ValidateRange(1, 10000)]
+  [int]$AuditSlots = 100,
+  [ValidateRange(0, 10000)]
+  [int]$AuditLagSlots = 32,
+  [ValidateRange(1, 1000000)]
+  [int]$AuditMaxCredits = 5000
 )
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
@@ -32,7 +40,14 @@ try {
   $secretPointer = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($secret)
   $env:HELIUS_API_KEY = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($secretPointer)
 
-  & node src/helius-stream.ts --max-gap-slots $MaxGapSlots --max-gap-credits $MaxGapCredits --page-limit $PageLimit
+  & node src/helius-stream.ts `
+    --max-gap-slots $MaxGapSlots `
+    --max-gap-credits $MaxGapCredits `
+    --page-limit $PageLimit `
+    --audit-interval-minutes $AuditIntervalMinutes `
+    --audit-slots $AuditSlots `
+    --audit-lag-slots $AuditLagSlots `
+    --audit-max-credits $AuditMaxCredits
   $exitCode = $LASTEXITCODE
 } finally {
   if ($secretPointer -ne [IntPtr]::Zero) {

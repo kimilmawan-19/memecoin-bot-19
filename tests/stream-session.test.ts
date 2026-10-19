@@ -3,7 +3,7 @@ import { readFile } from 'node:fs/promises';
 import { test } from 'node:test';
 import type { DiscoveryBatch } from '../src/discovery/events.ts';
 import type { DiscoveryCheckpointV3 } from '../src/discovery/cursor-store.ts';
-import { PUMP_PROGRAM, RAYDIUM_CPMM_PROGRAM } from '../src/discovery/parse-transaction.ts';
+import { parseDiscoveryTransaction, PUMP_PROGRAM, RAYDIUM_CPMM_PROGRAM } from '../src/discovery/parse-transaction.ts';
 import { DiscoveryStreamSession, type StreamClientPort } from '../src/discovery/stream-session.ts';
 import type { ParsedStreamNotification, ParsedStreamsFilter, ProgramDescription } from '../src/providers/solana/parsed-streams.ts';
 import { SOLANA_MAINNET_GENESIS_HASH } from '../src/providers/solana/helius-readonly.ts';
@@ -179,6 +179,78 @@ test('stream session rejects a changed program schema before connecting', async 
   });
   await assert.rejects(session.start(), /program schema changed/);
   assert.equal(client.connectCalls, 0);
+});
+
+test('stream session audit compares recent stream evidence with a finalized full scan', async () => {
+  const client = new FakeClient();
+  let finalized = item.slot;
+  const audits: unknown[] = [];
+  const expected = parseDiscoveryTransaction(
+    rawTransaction(item.slot + 1, fixtureInstructions()), item.signature);
+  const session = new DiscoveryStreamSession(client, {
+    checkpoint: checkpoint(item.slot),
+    verify: async () => rawTransaction(item.slot + 1, fixtureInstructions()),
+    finalizedSlot: async () => finalized,
+    reconcile: async () => ({ events: [], pages: 0, transactionsRead: 0, estimatedCredits: 0 }),
+    auditReconcile: async () => ({
+      events: expected, pages: 1, transactionsRead: 1, estimatedCredits: 10
+    }),
+    writeCheckpoint: async () => {},
+    onBatch: () => {},
+    onAudit: (audit) => { audits.push(audit); },
+    onError: () => {},
+    now: () => new Date('2026-10-19T00:00:00.000Z'),
+    sleep: async () => {},
+    auditSlots: 5,
+    auditLagSlots: 0,
+    autoReconnect: false
+  });
+  await session.start();
+  client.emit({
+    subscription: 1,
+    contextSlot: item.slot + 2,
+    signature: item.signature,
+    slot: item.slot + 1,
+    instructions: [{ programId: PUMP_PROGRAM, instructionName: 'create_v2' }]
+  });
+  await new Promise((resolve) => setImmediate(resolve));
+  await new Promise((resolve) => setImmediate(resolve));
+  finalized = item.slot + 1;
+  const result = await session.auditRecent();
+  assert.deepEqual(result, {
+    fromSlot: Math.max(0, item.slot + 1 - 4),
+    toSlot: item.slot + 1,
+    events: 1,
+    observed: 1
+  });
+  assert.deepEqual(audits, [result]);
+  await session.stop();
+});
+
+test('stream session audit fails closed when the full scan sees an event the stream missed', async () => {
+  const client = new FakeClient();
+  const expected = parseDiscoveryTransaction(
+    rawTransaction(item.slot + 1, fixtureInstructions()), item.signature);
+  const session = new DiscoveryStreamSession(client, {
+    checkpoint: checkpoint(item.slot + 1),
+    verify: async () => rawTransaction(item.slot + 1, fixtureInstructions()),
+    finalizedSlot: async () => item.slot + 1,
+    reconcile: async () => ({ events: [], pages: 0, transactionsRead: 0, estimatedCredits: 0 }),
+    auditReconcile: async () => ({
+      events: expected, pages: 1, transactionsRead: 1, estimatedCredits: 10
+    }),
+    writeCheckpoint: async () => {},
+    onBatch: () => {},
+    onError: () => {},
+    now: () => new Date('2026-10-19T00:00:00.000Z'),
+    sleep: async () => {},
+    auditSlots: 5,
+    auditLagSlots: 0,
+    autoReconnect: false
+  });
+  await session.start();
+  await assert.rejects(session.auditRecent(), /audit mismatch/);
+  await session.stop();
 });
 
 test('stream session fails closed when a hinted finalized transaction has no discovery event', async () => {
