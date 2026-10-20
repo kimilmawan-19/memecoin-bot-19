@@ -1,4 +1,5 @@
 import { fileURLToPath } from 'node:url';
+import { dirname, join } from 'node:path';
 import { runCycle } from './cycle.ts';
 import {
   readDiscoveryCheckpoint, withDiscoveryCursorLock, writeDiscoveryCheckpointV3,
@@ -6,6 +7,7 @@ import {
 } from './discovery/cursor-store.ts';
 import { safePollFailureDetail } from './discovery/poll-diagnostics.ts';
 import { reconcileSlotRange } from './discovery/reconcile.ts';
+import { openEventJournal } from './discovery/event-journal.ts';
 import { openCreditBudget } from './discovery/credit-ledger.ts';
 import { DiscoveryStreamSession } from './discovery/stream-session.ts';
 import { HeliusReadOnlyClient, SOLANA_MAINNET_GENESIS_HASH } from './providers/solana/helius-readonly.ts';
@@ -28,6 +30,7 @@ type Arguments = Readonly<{
   maxRuntimeMinutes: number;
   maxConsecutiveDiscards: number;
   statusIntervalSeconds: number;
+  journalPath: string | null;
 }>;
 
 let failureStage = 'starting';
@@ -83,8 +86,12 @@ async function main(): Promise<void> {
       throw new Error('Helius endpoint is not Solana mainnet');
     }
 
-    failureStage = 'starting Parsed Streams session';
+    failureStage = 'opening local credit budget';
     const budget = await openCreditBudget(ledgerPath, args.dailyCreditCap);
+    failureStage = 'opening local event journal';
+    const journal = await openEventJournal(
+      args.journalPath ?? join(dirname(statePath), 'discovered-events.jsonl'));
+    failureStage = 'starting Parsed Streams session';
     session = new DiscoveryStreamSession(streams, {
       checkpoint: previous,
       maxGapSlots: args.maxGapSlots,
@@ -119,6 +126,7 @@ async function main(): Promise<void> {
       writeCheckpoint: (next) => writeDiscoveryCheckpointV3(statePath, next),
       onBatch: async (batch, context) => {
         const now = new Date();
+        const journalLogged = await journal.append(batch.events, now.toISOString());
         const candidates = batch.candidates.map((candidate) => ({
           mint: candidate.mint,
           observedAt: now.toISOString(),
@@ -145,6 +153,7 @@ async function main(): Promise<void> {
           observedSlot: context.observedSlot,
           eventsDiscovered: batch.events.length,
           candidates: batch.candidates.length,
+          journalLogged,
           decisions: sample,
           decisionsOmitted: Math.max(0, decisions.length - sample.length),
           safety: safety()
@@ -228,6 +237,7 @@ function parseArguments(argv: readonly string[]): Arguments {
   let maxRuntimeMinutes = 0;
   let maxConsecutiveDiscards = 25;
   let statusIntervalSeconds = 300;
+  let journalPath: string | null = null;
   for (let index = 0; index < argv.length; index++) {
     const argument = argv[index];
     if (argument === '--max-gap-slots') {
@@ -258,6 +268,8 @@ function parseArguments(argv: readonly string[]): Arguments {
       maxConsecutiveDiscards = parseInteger(argv[++index], '--max-consecutive-discards');
     } else if (argument === '--status-interval-seconds') {
       statusIntervalSeconds = parseInteger(argv[++index], '--status-interval-seconds');
+    } else if (argument === '--journal-path') {
+      journalPath = parsePath(argv[++index], '--journal-path');
     } else {
       throw new Error('Invalid stream command arguments');
     }
@@ -279,7 +291,7 @@ function parseArguments(argv: readonly string[]): Arguments {
     maxGapSlots, maxGapCredits, pageLimit,
     auditIntervalMinutes, auditSlots, auditLagSlots, auditMaxCredits,
     statePath, scope, dailyCreditCap, maxRuntimeMinutes, maxConsecutiveDiscards,
-    statusIntervalSeconds
+    statusIntervalSeconds, journalPath
   };
 }
 
@@ -290,9 +302,9 @@ function parseInteger(value: string | undefined, name: string): number {
   return parsed;
 }
 
-function parsePath(value: string | undefined): string {
-  if (!value || value.length > 1_024 || /[\x00-\x1f]/.test(value) || !/\.json$/i.test(value)) {
-    throw new Error('Invalid --state-path value');
+function parsePath(value: string | undefined, name = '--state-path'): string {
+  if (!value || value.length > 1_024 || /[\x00-\x1f]/.test(value) || !/\.jsonl?$/i.test(value)) {
+    throw new Error(`Invalid ${name} value`);
   }
   return value;
 }

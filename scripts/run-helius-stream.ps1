@@ -23,6 +23,7 @@ param(
   [int]$MaxConsecutiveDiscards = 25,
   [ValidateRange(15, 7200)]
   [int]$StatusIntervalSeconds = 300,
+  [string]$JournalPath = '',
   [string]$StatePath = ''
 )
 
@@ -66,6 +67,7 @@ try {
     '--status-interval-seconds', $StatusIntervalSeconds
   )
   if ($MaxRuntimeMinutes -gt 0) { $arguments += @('--max-runtime-minutes', $MaxRuntimeMinutes) }
+  if ($JournalPath) { $arguments += @('--journal-path', $JournalPath) }
   if ($StatePath) { $arguments += @('--state-path', $StatePath) }
   & node @arguments
   $exitCode = $LASTEXITCODE
