@@ -322,6 +322,34 @@ test('stream session stops when the daily credit cap is reached', async () => {
   await session.stop();
 });
 
+test('graduated audit ignores TOKEN_CREATED events from the scan window', async () => {
+  const client = new FakeClient();
+  const errors: Error[] = [];
+  const created = parseDiscoveryTransaction(
+    rawTransaction(item.slot + 1, fixtureInstructions()), item.signature);
+  const session = new DiscoveryStreamSession(client, {
+    checkpoint: checkpoint(item.slot),
+    verify: async () => null,
+    finalizedSlot: async () => item.slot + 1,
+    reconcile: async () => ({ events: [], pages: 0, transactionsRead: 0, estimatedCredits: 0 }),
+    auditReconcile: async () => ({ events: created, pages: 1, transactionsRead: 1, estimatedCredits: 10 }),
+    writeCheckpoint: async () => {},
+    onBatch: () => {},
+    onError: (error) => { errors.push(error); },
+    now: () => new Date('2026-10-19T00:00:00.000Z'),
+    sleep: async () => {},
+    scope: 'graduated',
+    auditSlots: 5,
+    auditLagSlots: 0,
+    autoReconnect: false
+  });
+  await session.start();
+  const result = await session.auditRecent();
+  assert.equal(result?.events, 0);
+  assert.deepEqual(errors, []);
+  await session.stop();
+});
+
 test('stream session discards out-of-scope hints and keeps advancing', async () => {
   const client = new FakeClient();
   const errors: Error[] = [];

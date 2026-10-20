@@ -73,7 +73,7 @@ export class DiscoveryStreamSession {
   private readonly sleep: (milliseconds: number) => Promise<void>;
   private readonly hints = new Map<string, Hint>();
   private readonly descriptions = new Map<string, ProgramDescription>();
-  private readonly observedEvents = new Map<string, Readonly<{ slot: number }>>();
+  private readonly observedEvents = new Map<string, Readonly<{ slot: number; kind: DiscoveryEvent['kind'] }>>();
   private readonly auditSlots: number;
   private readonly auditLagSlots: number;
   private committedSlot: number;
@@ -180,6 +180,10 @@ export class DiscoveryStreamSession {
     }
   }
 
+  private inScopeKind(kind: DiscoveryEvent['kind']): boolean {
+    return this.options.scope !== 'graduated' || kind !== 'TOKEN_CREATED';
+  }
+
   async auditRecent(): Promise<StreamAuditResult | null> {
     if (this.stopped || this.paused || !this.connected) return null;
     const head = await this.finalizedSlot();
@@ -188,10 +192,14 @@ export class DiscoveryStreamSession {
     const fromSlot = Math.max(0, toSlot - this.auditSlots + 1);
     const result = await (this.options.auditReconcile ?? this.options.reconcile)(fromSlot, toSlot);
     await this.chargeCredits(result.estimatedCredits);
-    const expected = new Set(result.events.map((event) => event.evidenceId));
+    const expected = new Set(result.events
+      .filter((event) => this.inScopeKind(event.kind))
+      .map((event) => event.evidenceId));
     const observed = new Set<string>();
     for (const [evidenceId, event] of this.observedEvents) {
-      if (event.slot >= fromSlot && event.slot <= toSlot) observed.add(evidenceId);
+      if (event.slot >= fromSlot && event.slot <= toSlot && this.inScopeKind(event.kind)) {
+        observed.add(evidenceId);
+      }
     }
     for (const evidenceId of expected) {
       if (!observed.has(evidenceId)) {
@@ -477,7 +485,7 @@ export class DiscoveryStreamSession {
 
   private recordObserved(events: readonly DiscoveryEvent[]): void {
     for (const event of events) {
-      this.observedEvents.set(event.evidenceId, { slot: event.slot });
+      this.observedEvents.set(event.evidenceId, { slot: event.slot, kind: event.kind });
     }
     const retention = Math.max(10_000, this.auditSlots * 4);
     const cutoff = Math.max(0, this.observedSlot - retention);
