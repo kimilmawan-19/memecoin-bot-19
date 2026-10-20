@@ -51,6 +51,7 @@ export interface StreamSessionOptions {
   autoReconnect?: boolean;
   scope?: 'all' | 'graduated';
   budget?: CreditBudget;
+  maxConsecutiveDiscards?: number;
 }
 
 type Hint = Readonly<{
@@ -88,6 +89,9 @@ export class DiscoveryStreamSession {
   private legacy: DiscoveryCheckpointV3['legacy'];
   private abandonedRanges: AbandonedRange[];
   private lastCommitAt = 0;
+  private discardedTotal = 0;
+  private consecutiveDiscards = 0;
+  private readonly maxConsecutiveDiscards: number;
 
   constructor(client: StreamClientPort, options: StreamSessionOptions) {
     this.client = client;
@@ -100,6 +104,10 @@ export class DiscoveryStreamSession {
     if (!Number.isInteger(this.auditSlots) || this.auditSlots < 1 || this.auditSlots > 10_000 ||
         !Number.isInteger(this.auditLagSlots) || this.auditLagSlots < 0 || this.auditLagSlots > 10_000) {
       throw new Error('Invalid discovery audit range');
+    }
+    this.maxConsecutiveDiscards = options.maxConsecutiveDiscards ?? 25;
+    if (!Number.isInteger(this.maxConsecutiveDiscards) || this.maxConsecutiveDiscards < 1) {
+      throw new Error('Invalid discovery discard limit');
     }
     this.committedSlot = options.checkpoint?.committedSlot ?? 0;
     this.lastWrittenSlot = this.committedSlot;
@@ -282,12 +290,14 @@ export class DiscoveryStreamSession {
     observedSlot: number;
     pendingHints: number;
     creditsUsed: number;
+    discarded: number;
   }> {
     return {
       committedSlot: this.committedSlot,
       observedSlot: this.observedSlot,
       pendingHints: this.hints.size,
-      creditsUsed: this.options.budget?.used() ?? 0
+      creditsUsed: this.options.budget?.used() ?? 0,
+      discarded: this.discardedTotal
     };
   }
 
@@ -361,17 +371,27 @@ export class DiscoveryStreamSession {
           throw new Error('Discovery stream slot mismatch; review required');
         }
         const events = parseDiscoveryTransaction(raw, hint.signature);
-        if (events.length === 0) {
-          throw new Error('Discovery stream hint unverified; review required');
-        }
-        this.recordObserved(events);
-        const batch = this.index.ingest(events);
-        if (batch.events.length > 0 || batch.candidates.length > 0) {
-          await this.options.onBatch(batch, {
-            committedSlot: this.committedSlot,
-            observedSlot: this.observedSlot,
-            source: 'live'
-          });
+        if (events.length > 0) {
+          this.consecutiveDiscards = 0;
+          this.recordObserved(events);
+          const batch = this.index.ingest(events);
+          if (batch.events.length > 0 || batch.candidates.length > 0) {
+            await this.options.onBatch(batch, {
+              committedSlot: this.committedSlot,
+              observedSlot: this.observedSlot,
+              source: 'live'
+            });
+          }
+        } else {
+          // The filter matched but the event is out of parser scope (e.g. a
+          // Raydium pool quoted in neither WSOL nor USDC, or a Pump account
+          // touching PumpSwap without being a migration). That is a valid
+          // outcome; only sustained discarding signals parser/catalog drift.
+          this.discardedTotal++;
+          this.consecutiveDiscards++;
+          if (this.consecutiveDiscards > this.maxConsecutiveDiscards) {
+            throw new Error('Discovery stream discard limit reached; review required');
+          }
         }
         this.hints.delete(hint.signature);
         const pending = this.nextHint();

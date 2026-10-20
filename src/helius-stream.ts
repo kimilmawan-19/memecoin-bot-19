@@ -26,6 +26,7 @@ type Arguments = Readonly<{
   scope: 'all' | 'graduated';
   dailyCreditCap: number;
   maxRuntimeMinutes: number;
+  maxConsecutiveDiscards: number;
 }>;
 
 let failureStage = 'starting';
@@ -90,6 +91,7 @@ async function main(): Promise<void> {
       pageLimit: args.pageLimit,
       scope: args.scope,
       budget,
+      maxConsecutiveDiscards: args.maxConsecutiveDiscards,
       auditSlots: args.auditSlots,
       auditLagSlots: args.auditLagSlots,
       auditReconcile: (fromSlot, toSlot) => reconcileSlotRange(rpc, fromSlot, toSlot, {
@@ -208,6 +210,7 @@ function parseArguments(argv: readonly string[]): Arguments {
   let scope: 'all' | 'graduated' = 'all';
   let dailyCreditCap = 50_000;
   let maxRuntimeMinutes = 0;
+  let maxConsecutiveDiscards = 25;
   for (let index = 0; index < argv.length; index++) {
     const argument = argv[index];
     if (argument === '--max-gap-slots') {
@@ -234,6 +237,8 @@ function parseArguments(argv: readonly string[]): Arguments {
       dailyCreditCap = parseInteger(argv[++index], '--daily-credit-cap');
     } else if (argument === '--max-runtime-minutes') {
       maxRuntimeMinutes = parseInteger(argv[++index], '--max-runtime-minutes');
+    } else if (argument === '--max-consecutive-discards') {
+      maxConsecutiveDiscards = parseInteger(argv[++index], '--max-consecutive-discards');
     } else {
       throw new Error('Invalid stream command arguments');
     }
@@ -246,13 +251,14 @@ function parseArguments(argv: readonly string[]): Arguments {
       auditLagSlots < 0 || auditLagSlots > 10_000 ||
       auditMaxCredits < 1 || auditMaxCredits > 1_000_000 ||
       dailyCreditCap < 1 || dailyCreditCap > 1_000_000_000 ||
-      maxRuntimeMinutes < 0 || maxRuntimeMinutes > 1_440) {
+      maxRuntimeMinutes < 0 || maxRuntimeMinutes > 1_440 ||
+      maxConsecutiveDiscards < 1 || maxConsecutiveDiscards > 10_000) {
     throw new Error('Invalid stream command arguments');
   }
   return {
     maxGapSlots, maxGapCredits, pageLimit,
     auditIntervalMinutes, auditSlots, auditLagSlots, auditMaxCredits,
-    statePath, scope, dailyCreditCap, maxRuntimeMinutes
+    statePath, scope, dailyCreditCap, maxRuntimeMinutes, maxConsecutiveDiscards
   };
 }
 

@@ -114,6 +114,8 @@ const SAFE_FAILURES = new Set([
   'Discovery gap exceeds configured budget; review required',
   'Discovery stream slot mismatch; review required',
   'Discovery stream hint unverified; review required',
+  'Discovery stream discard limit reached; review required',
+  'Invalid discovery discard limit',
   'Discovery stream buffer limit reached; review required',
   'Discovery stream health check failed',
   'Discovery stream audit failed',
@@ -128,6 +130,7 @@ const SAFE_FAILURES = new Set([
   'Invalid --scope value',
   'Invalid --daily-credit-cap value',
   'Invalid --max-runtime-minutes value',
+  'Invalid --max-consecutive-discards value',
   'Invalid finalized slot'
 ]);
 

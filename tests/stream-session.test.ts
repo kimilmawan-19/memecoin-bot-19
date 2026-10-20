@@ -15,12 +15,14 @@ const item = fixture.cases[0] as {
   expected: { mint: string };
 };
 
-function rawTransaction(slot: number, instructions: readonly unknown[] = []): unknown {
+function rawTransaction(
+  slot: number, instructions: readonly unknown[] = [], signature = item.signature
+): unknown {
   return {
     slot,
     blockTime: item.blockTime,
     meta: { err: null, innerInstructions: [] },
-    transaction: { signatures: [item.signature], message: { instructions } }
+    transaction: { signatures: [signature], message: { instructions } }
   };
 }
 
@@ -320,7 +322,7 @@ test('stream session stops when the daily credit cap is reached', async () => {
   await session.stop();
 });
 
-test('stream session fails closed when a hinted finalized transaction has no discovery event', async () => {
+test('stream session discards out-of-scope hints and keeps advancing', async () => {
   const client = new FakeClient();
   const errors: Error[] = [];
   const checkpoints: DiscoveryCheckpointV3[] = [];
@@ -342,12 +344,46 @@ test('stream session fails closed when a hinted finalized transaction has no dis
     contextSlot: item.slot + 2,
     signature: item.signature,
     slot: item.slot + 1,
-    instructions: [{ programId: PUMP_PROGRAM, instructionName: 'create_v2' }]
+    instructions: [{ programId: PUMP_PROGRAM, instructionName: 'migrate' }]
   });
   await new Promise((resolve) => setImmediate(resolve));
   await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(errors, []);
+  assert.equal(checkpoints.at(-1)?.committedSlot, item.slot + 1);
+  assert.equal(session.status().discarded, 1);
+  await session.stop();
+});
+
+test('stream session stops when consecutive discards suggest parser drift', async () => {
+  const client = new FakeClient();
+  const errors: Error[] = [];
+  const sigFor = (offset: number) => '9'.repeat(80) + String(offset);
+  const session = new DiscoveryStreamSession(client, {
+    checkpoint: checkpoint(item.slot),
+    verify: async (signature) => rawTransaction(item.slot + Number(signature.slice(-1)), [], signature),
+    finalizedSlot: async () => item.slot,
+    reconcile: async () => ({ events: [], pages: 0, transactionsRead: 0, estimatedCredits: 0 }),
+    writeCheckpoint: async () => {},
+    onBatch: () => {},
+    onError: (error) => { errors.push(error); },
+    now: () => new Date('2026-10-19T00:00:00.000Z'),
+    sleep: async () => {},
+    maxConsecutiveDiscards: 2,
+    autoReconnect: false
+  });
+  await session.start();
+  for (let offset = 1; offset <= 3; offset++) {
+    client.emit({
+      subscription: 1,
+      contextSlot: item.slot + 4,
+      signature: sigFor(offset),
+      slot: item.slot + offset,
+      instructions: [{ programId: PUMP_PROGRAM, instructionName: 'migrate' }]
+    });
+  }
+  await new Promise((resolve) => setImmediate(resolve));
+  await new Promise((resolve) => setImmediate(resolve));
   assert.equal(errors.length, 1);
-  assert.match(errors[0].message, /hint unverified/);
-  assert.equal(checkpoints.at(-1)?.committedSlot, item.slot);
+  assert.match(errors[0].message, /discard limit reached/);
   await session.stop();
 });
