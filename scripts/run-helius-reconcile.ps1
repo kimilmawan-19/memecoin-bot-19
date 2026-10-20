@@ -1,5 +1,6 @@
 param(
   [switch]$DryRun,
+  [switch]$AcceptGap,
   [ValidateRange(1, 10000000)]
   [int]$MaxSlots = 10000,
   [ValidateRange(1, 100000000)]
@@ -41,6 +42,7 @@ try {
     '--page-limit', $PageLimit
   )
   if ($DryRun) { $arguments += '--dry-run' }
+  if ($AcceptGap) { $arguments += '--accept-gap' }
   if ($StatePath) { $arguments += @('--state-path', $StatePath) }
   & node @arguments
   $exitCode = $LASTEXITCODE

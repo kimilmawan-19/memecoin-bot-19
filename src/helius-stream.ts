@@ -6,11 +6,13 @@ import {
 } from './discovery/cursor-store.ts';
 import { safePollFailureDetail } from './discovery/poll-diagnostics.ts';
 import { reconcileSlotRange } from './discovery/reconcile.ts';
+import { openCreditBudget } from './discovery/credit-ledger.ts';
 import { DiscoveryStreamSession } from './discovery/stream-session.ts';
 import { HeliusReadOnlyClient, SOLANA_MAINNET_GENESIS_HASH } from './providers/solana/helius-readonly.ts';
 import { HeliusParsedStreamsClient } from './providers/solana/parsed-streams.ts';
 
 const defaultStatePath = fileURLToPath(new URL('../data/helius-discovery-cursors.json', import.meta.url));
+const ledgerPath = fileURLToPath(new URL('../data/helius-credit-ledger.json', import.meta.url));
 
 type Arguments = Readonly<{
   maxGapSlots: number;
@@ -21,6 +23,9 @@ type Arguments = Readonly<{
   auditLagSlots: number;
   auditMaxCredits: number;
   statePath: string | null;
+  scope: 'all' | 'graduated';
+  dailyCreditCap: number;
+  maxRuntimeMinutes: number;
 }>;
 
 let failureStage = 'starting';
@@ -77,11 +82,14 @@ async function main(): Promise<void> {
     }
 
     failureStage = 'starting Parsed Streams session';
+    const budget = await openCreditBudget(ledgerPath, args.dailyCreditCap);
     session = new DiscoveryStreamSession(streams, {
       checkpoint: previous,
       maxGapSlots: args.maxGapSlots,
       maxGapCredits: args.maxGapCredits,
       pageLimit: args.pageLimit,
+      scope: args.scope,
+      budget,
       auditSlots: args.auditSlots,
       auditLagSlots: args.auditLagSlots,
       auditReconcile: (fromSlot, toSlot) => reconcileSlotRange(rpc, fromSlot, toSlot, {
@@ -145,6 +153,7 @@ async function main(): Promise<void> {
       }
     });
 
+    let runtimeTimer: ReturnType<typeof setTimeout> | null = null;
     const health = setInterval(() => {
       session?.healthCheck().catch((error: unknown) => {
         void session?.stop();
@@ -160,8 +169,26 @@ async function main(): Promise<void> {
 
     try {
       await session.start();
+      await writeOutput({
+        mode: 'stream-ready',
+        network: 'solana-mainnet',
+        scope: args.scope,
+        ...session.status(),
+        dailyCreditCap: args.dailyCreditCap,
+        safety: safety()
+      });
+      if (args.maxRuntimeMinutes > 0) {
+        runtimeTimer = setTimeout(stop, args.maxRuntimeMinutes * 60_000);
+      }
       await done;
+      await writeOutput({
+        mode: 'stream-stopped',
+        network: 'solana-mainnet',
+        ...session.status(),
+        safety: safety()
+      });
     } finally {
+      if (runtimeTimer) clearTimeout(runtimeTimer);
       clearInterval(health);
       clearInterval(audit);
       await session.stop();
@@ -178,6 +205,9 @@ function parseArguments(argv: readonly string[]): Arguments {
   let auditLagSlots = 32;
   let auditMaxCredits = 5_000;
   let statePath: string | null = null;
+  let scope: 'all' | 'graduated' = 'all';
+  let dailyCreditCap = 50_000;
+  let maxRuntimeMinutes = 0;
   for (let index = 0; index < argv.length; index++) {
     const argument = argv[index];
     if (argument === '--max-gap-slots') {
@@ -196,6 +226,14 @@ function parseArguments(argv: readonly string[]): Arguments {
       auditMaxCredits = parseInteger(argv[++index], '--audit-max-credits');
     } else if (argument === '--state-path') {
       statePath = parsePath(argv[++index]);
+    } else if (argument === '--scope') {
+      const value = argv[++index];
+      if (value !== 'all' && value !== 'graduated') throw new Error('Invalid --scope value');
+      scope = value;
+    } else if (argument === '--daily-credit-cap') {
+      dailyCreditCap = parseInteger(argv[++index], '--daily-credit-cap');
+    } else if (argument === '--max-runtime-minutes') {
+      maxRuntimeMinutes = parseInteger(argv[++index], '--max-runtime-minutes');
     } else {
       throw new Error('Invalid stream command arguments');
     }
@@ -206,12 +244,15 @@ function parseArguments(argv: readonly string[]): Arguments {
       auditIntervalMinutes < 1 || auditIntervalMinutes > 10_080 ||
       auditSlots < 1 || auditSlots > 10_000 ||
       auditLagSlots < 0 || auditLagSlots > 10_000 ||
-      auditMaxCredits < 1 || auditMaxCredits > 1_000_000) {
+      auditMaxCredits < 1 || auditMaxCredits > 1_000_000 ||
+      dailyCreditCap < 1 || dailyCreditCap > 1_000_000_000 ||
+      maxRuntimeMinutes < 0 || maxRuntimeMinutes > 1_440) {
     throw new Error('Invalid stream command arguments');
   }
   return {
     maxGapSlots, maxGapCredits, pageLimit,
-    auditIntervalMinutes, auditSlots, auditLagSlots, auditMaxCredits, statePath
+    auditIntervalMinutes, auditSlots, auditLagSlots, auditMaxCredits,
+    statePath, scope, dailyCreditCap, maxRuntimeMinutes
   };
 }
 

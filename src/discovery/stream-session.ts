@@ -1,7 +1,8 @@
 import { DiscoveryIndex, type DiscoveryBatch, type DiscoveryEvent } from './events.ts';
 import { parseDiscoveryTransaction, PUMP_PROGRAM, PUMPSWAP_PROGRAM, RAYDIUM_CPMM_PROGRAM } from './parse-transaction.ts';
 import { estimateReconcileCredits, type ReconcileResult } from './reconcile.ts';
-import type { DiscoveryCheckpointV3, DiscoveryProgramSchema } from './cursor-store.ts';
+import type { AbandonedRange, DiscoveryCheckpointV3, DiscoveryProgramSchema } from './cursor-store.ts';
+import type { CreditBudget } from './credit-ledger.ts';
 import { SOLANA_MAINNET_GENESIS_HASH } from '../providers/solana/helius-readonly.ts';
 import type {
   ParsedStreamNotification, ParsedStreamsFilter, ProgramDescription
@@ -48,6 +49,8 @@ export interface StreamSessionOptions {
   auditSlots?: number;
   auditLagSlots?: number;
   autoReconnect?: boolean;
+  scope?: 'all' | 'graduated';
+  budget?: CreditBudget;
 }
 
 type Hint = Readonly<{
@@ -83,6 +86,7 @@ export class DiscoveryStreamSession {
   private reconnectAttempt = 0;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private legacy: DiscoveryCheckpointV3['legacy'];
+  private abandonedRanges: AbandonedRange[];
   private lastCommitAt = 0;
 
   constructor(client: StreamClientPort, options: StreamSessionOptions) {
@@ -101,6 +105,7 @@ export class DiscoveryStreamSession {
     this.lastWrittenSlot = this.committedSlot;
     this.observedSlot = this.committedSlot;
     this.legacy = options.checkpoint?.legacy ?? null;
+    this.abandonedRanges = options.checkpoint?.abandonedRanges ? [...options.checkpoint.abandonedRanges] : [];
   }
 
   async start(): Promise<void> {
@@ -127,7 +132,21 @@ export class DiscoveryStreamSession {
       await this.commit(true);
     } else {
       if (head < this.committedSlot) throw new Error('Invalid finalized slot');
-      await this.reconcileGap(this.committedSlot + 1, head);
+      if (this.options.scope === 'graduated' && this.hadPumpCreatePrior(checkpoint) && head > this.committedSlot) {
+        // Switching an existing create-tracking cursor to graduated coverage
+        // must be a recorded decision, never a silent skip of the backlog.
+        this.abandonedRanges.push({
+          at: this.now().toISOString(),
+          fromSlot: this.committedSlot + 1,
+          toSlot: head,
+          reason: 'scope-change-graduated'
+        });
+        this.committedSlot = head;
+        this.observedSlot = Math.max(this.observedSlot, head);
+        this.dropHintsThrough(head);
+      } else {
+        await this.reconcileGap(this.committedSlot + 1, head);
+      }
     }
     await this.commit(true);
     this.paused = false;
@@ -159,6 +178,7 @@ export class DiscoveryStreamSession {
     if (toSlot < 0 || this.committedSlot < toSlot) return null;
     const fromSlot = Math.max(0, toSlot - this.auditSlots + 1);
     const result = await (this.options.auditReconcile ?? this.options.reconcile)(fromSlot, toSlot);
+    await this.chargeCredits(result.estimatedCredits);
     const expected = new Set(result.events.map((event) => event.evidenceId));
     const observed = new Set<string>();
     for (const [evidenceId, event] of this.observedEvents) {
@@ -238,12 +258,37 @@ export class DiscoveryStreamSession {
     for (const [program, description] of this.descriptions) {
       result[program] = {
         schemaHash: description.schemaHash,
-        requiredInstructions: program === PUMP_PROGRAM
-          ? [...PUMP_REQUIRED]
-          : [...RAYDIUM_REQUIRED]
+        requiredInstructions: program !== PUMP_PROGRAM
+          ? [...RAYDIUM_REQUIRED]
+          : this.options.scope === 'graduated'
+            ? [...PUMP_OPTIONAL_MIGRATIONS]
+            : [...PUMP_REQUIRED]
       };
     }
     return result;
+  }
+
+  private hadPumpCreatePrior(checkpoint: DiscoveryCheckpointV3): boolean {
+    const required = checkpoint.programs[PUMP_PROGRAM]?.requiredInstructions;
+    if (required && required.length > 0) {
+      return required.some((name) => name === 'create' || name === 'create_v2');
+    }
+    const legacy = checkpoint.legacy?.[PUMP_PROGRAM];
+    return legacy ? legacy.cursor !== null || legacy.backfill !== null : true;
+  }
+
+  status(): Readonly<{
+    committedSlot: number;
+    observedSlot: number;
+    pendingHints: number;
+    creditsUsed: number;
+  }> {
+    return {
+      committedSlot: this.committedSlot,
+      observedSlot: this.observedSlot,
+      pendingHints: this.hints.size,
+      creditsUsed: this.options.budget?.used() ?? 0
+    };
   }
 
   private async subscribeAll(): Promise<void> {
@@ -251,12 +296,14 @@ export class DiscoveryStreamSession {
     const raydium = this.descriptions.get(RAYDIUM_CPMM_PROGRAM);
     if (!pump || !raydium) throw new Error('Program description missing');
     const migrations = PUMP_OPTIONAL_MIGRATIONS.filter((name) => pump.instructions.includes(name));
-    await this.client.subscribe({
-      programs: [PUMP_PROGRAM],
-      instructionNames: [...PUMP_REQUIRED, ...migrations],
-      includeFailed: false,
-      includeCpi: true
-    }, PUMP_PROGRAM);
+    if (this.options.scope !== 'graduated') {
+      await this.client.subscribe({
+        programs: [PUMP_PROGRAM],
+        instructionNames: [...PUMP_REQUIRED, ...migrations],
+        includeFailed: false,
+        includeCpi: true
+      }, PUMP_PROGRAM);
+    }
     await this.client.subscribe({
       programs: [PUMP_PROGRAM],
       accounts: { include: [PUMPSWAP_PROGRAM] },
@@ -332,6 +379,7 @@ export class DiscoveryStreamSession {
           this.committedSlot = Math.max(this.committedSlot, hint.slot);
         }
         await this.commit(false);
+        await this.chargeCredits(2);
       }
       if (this.hints.size === 0) await this.commit(true);
     } catch (error) {
@@ -368,6 +416,7 @@ export class DiscoveryStreamSession {
       throw new Error('Discovery gap exceeds configured budget; review required');
     }
     const result = await this.options.reconcile(fromSlot, toSlot);
+    await this.chargeCredits(result.estimatedCredits);
     this.recordObserved(result.events);
     if (result.events.length > 0) {
       const batch = this.index.ingest(result.events);
@@ -411,6 +460,15 @@ export class DiscoveryStreamSession {
     }
   }
 
+  private async chargeCredits(amount: number): Promise<void> {
+    const budget = this.options.budget;
+    if (!budget) return;
+    await budget.add(amount);
+    if (budget.used() > budget.cap) {
+      throw new Error('Discovery credit cap reached; review required');
+    }
+  }
+
   private async commit(force: boolean): Promise<void> {
     if (this.stopped) return;
     if (!force && this.committedSlot <= this.lastWrittenSlot) return;
@@ -423,7 +481,10 @@ export class DiscoveryStreamSession {
       updatedAt: this.now().toISOString(),
       committedSlot: this.committedSlot,
       programs: this.programSchemas(),
-      legacy: this.legacy
+      legacy: this.legacy,
+      ...(this.abandonedRanges.length > 0
+        ? { abandonedRanges: [...this.abandonedRanges] }
+        : {})
     };
     await this.options.writeCheckpoint(checkpoint);
     this.lastWrittenSlot = this.committedSlot;

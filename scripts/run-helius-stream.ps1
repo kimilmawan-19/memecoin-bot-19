@@ -13,6 +13,12 @@ param(
   [int]$AuditLagSlots = 32,
   [ValidateRange(1, 1000000)]
   [int]$AuditMaxCredits = 5000,
+  [ValidateSet('all', 'graduated')]
+  [string]$Scope = 'all',
+  [ValidateRange(1, 1000000000)]
+  [int]$DailyCreditCap = 50000,
+  [ValidateRange(0, 1440)]
+  [int]$MaxRuntimeMinutes = 0,
   [string]$StatePath = ''
 )
 
@@ -49,8 +55,11 @@ try {
     '--audit-interval-minutes', $AuditIntervalMinutes,
     '--audit-slots', $AuditSlots,
     '--audit-lag-slots', $AuditLagSlots,
-    '--audit-max-credits', $AuditMaxCredits
+    '--audit-max-credits', $AuditMaxCredits,
+    '--scope', $Scope,
+    '--daily-credit-cap', $DailyCreditCap
   )
+  if ($MaxRuntimeMinutes -gt 0) { $arguments += @('--max-runtime-minutes', $MaxRuntimeMinutes) }
   if ($StatePath) { $arguments += @('--state-path', $StatePath) }
   & node @arguments
   $exitCode = $LASTEXITCODE

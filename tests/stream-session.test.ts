@@ -3,7 +3,7 @@ import { readFile } from 'node:fs/promises';
 import { test } from 'node:test';
 import type { DiscoveryBatch } from '../src/discovery/events.ts';
 import type { DiscoveryCheckpointV3 } from '../src/discovery/cursor-store.ts';
-import { parseDiscoveryTransaction, PUMP_PROGRAM, RAYDIUM_CPMM_PROGRAM } from '../src/discovery/parse-transaction.ts';
+import { parseDiscoveryTransaction, PUMPSWAP_PROGRAM, PUMP_PROGRAM, RAYDIUM_CPMM_PROGRAM } from '../src/discovery/parse-transaction.ts';
 import { DiscoveryStreamSession, type StreamClientPort } from '../src/discovery/stream-session.ts';
 import type { ParsedStreamNotification, ParsedStreamsFilter, ProgramDescription } from '../src/providers/solana/parsed-streams.ts';
 import { SOLANA_MAINNET_GENESIS_HASH } from '../src/providers/solana/helius-readonly.ts';
@@ -250,6 +250,73 @@ test('stream session audit fails closed when the full scan sees an event the str
   });
   await session.start();
   await assert.rejects(session.auditRecent(), /audit mismatch/);
+  await session.stop();
+});
+
+test('graduated scope records an abandoned backlog instead of paying a day of scans', async () => {
+  const client = new FakeClient();
+  let reconciled = false;
+  const checkpoints: DiscoveryCheckpointV3[] = [];
+  const session = new DiscoveryStreamSession(client, {
+    checkpoint: checkpoint(item.slot),
+    verify: async () => null,
+    finalizedSlot: async () => item.slot + 10,
+    reconcile: async () => {
+      reconciled = true;
+      return { events: [], pages: 0, transactionsRead: 0, estimatedCredits: 0 };
+    },
+    writeCheckpoint: async (cp) => { checkpoints.push(cp); },
+    onBatch: () => {},
+    onError: () => {},
+    now: () => new Date('2026-10-19T00:00:00.000Z'),
+    sleep: async () => {},
+    scope: 'graduated',
+    autoReconnect: false
+  });
+  await session.start();
+  assert.equal(reconciled, false);
+  assert.equal(client.subscriptions.length, 2);
+  assert.equal(client.subscriptions[0]?.instructionNames, undefined);
+  assert.deepEqual(client.subscriptions[0]?.accounts?.include, [PUMPSWAP_PROGRAM]);
+  const last = checkpoints.at(-1);
+  assert.equal(last?.committedSlot, item.slot + 10);
+  assert.equal(last?.abandonedRanges?.length, 1);
+  assert.equal(last?.abandonedRanges?.[0]?.reason, 'scope-change-graduated');
+  assert.equal(last?.abandonedRanges?.[0]?.fromSlot, item.slot + 1);
+  assert.equal(last?.abandonedRanges?.[0]?.toSlot, item.slot + 10);
+  await session.stop();
+});
+
+test('stream session stops when the daily credit cap is reached', async () => {
+  const client = new FakeClient();
+  const errors: Error[] = [];
+  let used = 0;
+  const session = new DiscoveryStreamSession(client, {
+    checkpoint: checkpoint(item.slot),
+    verify: async () => rawTransaction(item.slot + 1, fixtureInstructions()),
+    finalizedSlot: async () => item.slot,
+    reconcile: async () => ({ events: [], pages: 0, transactionsRead: 0, estimatedCredits: 0 }),
+    writeCheckpoint: async () => {},
+    onBatch: () => {},
+    onError: (error) => { errors.push(error); },
+    now: () => new Date('2026-10-19T00:00:00.000Z'),
+    sleep: async () => {},
+    budget: { cap: 1, used: () => used, add: async (amount) => { used += amount; } },
+    autoReconnect: false
+  });
+  await session.start();
+  client.emit({
+    subscription: 1,
+    contextSlot: item.slot + 2,
+    signature: item.signature,
+    slot: item.slot + 1,
+    instructions: [{ programId: PUMP_PROGRAM, instructionName: 'create_v2' }]
+  });
+  await new Promise((resolve) => setImmediate(resolve));
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(used, 2);
+  assert.equal(errors.length, 1);
+  assert.match(errors[0].message, /credit cap reached/);
   await session.stop();
 });
 

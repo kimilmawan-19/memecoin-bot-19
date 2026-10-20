@@ -52,6 +52,8 @@ const SAFE_FAILURES = new Set([
   'Invalid discovery index capacity',
   'Invalid discovery checkpoint state',
   'Discovery checkpoint cannot move backwards',
+  'Discovery checkpoint cannot lose abandoned ranges',
+  'Accept-gap requires a v3 discovery checkpoint',
   'Discovery checkpoint schema is newer; legacy poller cannot overwrite it',
   'Legacy checkpoint requires helius:reconcile before streaming',
   'Legacy checkpoint has no anchor; provide --from-slot after review',
@@ -118,6 +120,14 @@ const SAFE_FAILURES = new Set([
   'Discovery stream already stopped',
   'Invalid discovery audit range',
   'Parsed Streams audit mismatch; review required',
+  'Discovery credit cap reached; review required',
+  'Invalid credit budget cap',
+  'Invalid credit amount',
+  'Invalid credit ledger state',
+  'Unable to save credit ledger',
+  'Invalid --scope value',
+  'Invalid --daily-credit-cap value',
+  'Invalid --max-runtime-minutes value',
   'Invalid finalized slot'
 ]);
 

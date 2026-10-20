@@ -18,6 +18,13 @@ export type DiscoveryProgramSchema = Readonly<{
   requiredInstructions: readonly string[];
 }>;
 
+export type AbandonedRange = Readonly<{
+  at: string;
+  fromSlot: number;
+  toSlot: number;
+  reason: string;
+}>;
+
 export type DiscoveryCheckpointV3 = Readonly<{
   schemaVersion: 3;
   network: 'solana-mainnet';
@@ -26,6 +33,7 @@ export type DiscoveryCheckpointV3 = Readonly<{
   committedSlot: number;
   programs: Readonly<Record<string, DiscoveryProgramSchema>>;
   legacy: DiscoveryCursorState | null;
+  abandonedRanges?: readonly AbandonedRange[];
 }>;
 
 export type DiscoveryCheckpointRead =
@@ -83,12 +91,15 @@ export async function readDiscoveryCheckpoint(path: string): Promise<DiscoveryCh
   }
 
   if (value.schemaVersion !== 3) throw new Error('Invalid local discovery checkpoint');
-  if (!sameKeys(value, CHECKPOINT_V3_KEYS) ||
+  const hasAbandoned = Object.prototype.hasOwnProperty.call(value, 'abandonedRanges');
+  const allowedKeys = hasAbandoned ? [...CHECKPOINT_V3_KEYS, 'abandonedRanges'] : CHECKPOINT_V3_KEYS;
+  if (!sameKeys(value, allowedKeys) ||
       value.network !== 'solana-mainnet' || value.genesisHash !== SOLANA_MAINNET_GENESIS_HASH ||
       typeof value.updatedAt !== 'string' || !isExactIsoTime(value.updatedAt) ||
       !Number.isSafeInteger(value.committedSlot) || (value.committedSlot as number) < 0 ||
       !isRecord(value.programs) ||
-      (value.legacy !== null && !isRecord(value.legacy))) {
+      (value.legacy !== null && !isRecord(value.legacy)) ||
+      (hasAbandoned && !validAbandonedRanges(value.abandonedRanges))) {
     throw new Error('Invalid local discovery checkpoint');
   }
   if (!validProgramSchemas(value.programs)) throw new Error('Invalid local discovery checkpoint');
@@ -110,7 +121,8 @@ export async function readDiscoveryCheckpoint(path: string): Promise<DiscoveryCh
     updatedAt: value.updatedAt,
     committedSlot: value.committedSlot as number,
     programs: value.programs as Record<string, DiscoveryProgramSchema>,
-    legacy
+    legacy,
+    abandonedRanges: hasAbandoned ? value.abandonedRanges as AbandonedRange[] : []
   };
 }
 
@@ -132,21 +144,29 @@ export async function writeDiscoveryCheckpointV3(
       checkpoint.genesisHash !== SOLANA_MAINNET_GENESIS_HASH ||
       !Number.isSafeInteger(checkpoint.committedSlot) || checkpoint.committedSlot < 0 ||
       !validProgramSchemas(checkpoint.programs) ||
-      (checkpoint.legacy !== null && !validCursorMap(checkpoint.legacy))) {
+      (checkpoint.legacy !== null && !validCursorMap(checkpoint.legacy)) ||
+      (checkpoint.abandonedRanges !== undefined && !validAbandonedRanges(checkpoint.abandonedRanges))) {
     throw new Error('Invalid discovery checkpoint state');
   }
   const previous = await readDiscoveryCheckpoint(path);
-  if (previous && previous.schemaVersion === 3 && checkpoint.committedSlot < previous.committedSlot) {
-    throw new Error('Discovery checkpoint cannot move backwards');
+  if (previous && previous.schemaVersion === 3) {
+    if (checkpoint.committedSlot < previous.committedSlot) {
+      throw new Error('Discovery checkpoint cannot move backwards');
+    }
+    if ((checkpoint.abandonedRanges?.length ?? 0) < (previous.abandonedRanges?.length ?? 0)) {
+      throw new Error('Discovery checkpoint cannot lose abandoned ranges');
+    }
   }
-  const document: DiscoveryCheckpointV3 = {
-    schemaVersion: 3,
-    network: 'solana-mainnet',
+  const document = {
+    schemaVersion: 3 as const,
+    network: 'solana-mainnet' as const,
     genesisHash: SOLANA_MAINNET_GENESIS_HASH,
     updatedAt: checkpoint.updatedAt,
     committedSlot: checkpoint.committedSlot,
     programs: checkpoint.programs,
-    legacy: checkpoint.legacy
+    legacy: checkpoint.legacy,
+    ...(checkpoint.abandonedRanges && checkpoint.abandonedRanges.length > 0
+      ? { abandonedRanges: [...checkpoint.abandonedRanges] } : {})
   };
   await writeJsonAtomic(path, document);
 }
@@ -244,6 +264,22 @@ function validCursorMap(value: unknown): value is DiscoveryCursorState {
   if (!isRecord(value)) return false;
   return Object.entries(value).every(([program, state]) =>
     PROGRAMS.has(program) && validStoredProgramCursor(state));
+}
+
+function validAbandonedRanges(value: unknown): value is readonly AbandonedRange[] {
+  return Array.isArray(value) && value.length <= 100 &&
+    value.every((entry) => validAbandonedRange(entry));
+}
+
+function validAbandonedRange(value: unknown): value is AbandonedRange {
+  if (!isRecord(value) || !sameKeys(value, ['at', 'fromSlot', 'reason', 'toSlot']) ||
+      typeof value.at !== 'string' || !isExactIsoTime(value.at) ||
+      typeof value.reason !== 'string' || !/^[a-z0-9-]{1,64}$/.test(value.reason) ||
+      !Number.isSafeInteger(value.fromSlot) || (value.fromSlot as number) < 0 ||
+      !Number.isSafeInteger(value.toSlot) || (value.toSlot as number) < (value.fromSlot as number)) {
+    return false;
+  }
+  return true;
 }
 
 function validProgramSchemas(value: Record<string, unknown>): boolean {

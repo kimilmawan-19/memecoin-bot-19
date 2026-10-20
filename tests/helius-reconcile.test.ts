@@ -168,7 +168,10 @@ test('checkpoint v3 migrates legacy state, protects monotonicity, and never over
       programs: {
         [PUMP_PROGRAM]: { schemaHash: 'a'.repeat(64), requiredInstructions: ['create'] }
       },
-      legacy
+      legacy,
+      abandonedRanges: [
+        { at: '2026-10-19T00:00:30.000Z', fromSlot: 50, toSlot: 99, reason: 'operator-accepted' }
+      ]
     };
     await writeDiscoveryCheckpointV3(path, v3);
     assert.deepEqual(await readDiscoveryCheckpoint(path), v3);
@@ -177,6 +180,10 @@ test('checkpoint v3 migrates legacy state, protects monotonicity, and never over
     await assert.rejects(
       writeDiscoveryCheckpointV3(path, { ...v3, committedSlot: 99 }),
       /cannot move backwards/
+    );
+    await assert.rejects(
+      writeDiscoveryCheckpointV3(path, { ...v3, abandonedRanges: [] }),
+      /cannot lose abandoned ranges/
     );
     await assert.rejects(
       writeDiscoveryCursorState(path, legacy),

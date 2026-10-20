@@ -16,6 +16,7 @@ const SIGNATURE = /^[1-9A-HJ-NP-Za-km-z]{80,90}$/;
 
 type Arguments = Readonly<{
   dryRun: boolean;
+  acceptGap: boolean;
   fromSlot: number | null;
   toSlot: number | null;
   maxSlots: number;
@@ -45,6 +46,11 @@ async function main(): Promise<void> {
     const checkpoint = await readDiscoveryCheckpoint(statePath);
     if (!checkpoint) {
       throw new Error('No local discovery checkpoint; start the stream to bootstrap at head');
+    }
+
+    if (args.acceptGap) {
+      await runAcceptGap(client, checkpoint, args, statePath);
+      return;
     }
 
     failureStage = 'resolving reconciliation range';
@@ -132,6 +138,7 @@ async function main(): Promise<void> {
 
 function parseArguments(argv: readonly string[]): Arguments {
   let dryRun = false;
+  let acceptGap = false;
   let fromSlot: number | null = null;
   let toSlot: number | null = null;
   let maxSlots = 10_000;
@@ -143,6 +150,8 @@ function parseArguments(argv: readonly string[]): Arguments {
     const argument = argv[index];
     if (argument === '--dry-run') {
       dryRun = true;
+    } else if (argument === '--accept-gap') {
+      acceptGap = true;
     } else if (argument === '--from-slot') {
       fromSlot = parseInteger(argv[++index], '--from-slot');
     } else if (argument === '--to-slot') {
@@ -166,7 +175,7 @@ function parseArguments(argv: readonly string[]): Arguments {
     throw new Error('Invalid reconcile command arguments');
   }
   return {
-    dryRun, fromSlot, toSlot, maxSlots, maxCredits, pageLimit, transactionsPerSlot, statePath
+    dryRun, acceptGap, fromSlot, toSlot, maxSlots, maxCredits, pageLimit, transactionsPerSlot, statePath
   };
 }
 
@@ -182,6 +191,61 @@ function parsePath(value: string | undefined): string {
     throw new Error('Invalid --state-path value');
   }
   return value;
+}
+
+async function runAcceptGap(
+  client: HeliusReadOnlyClient,
+  checkpoint: NonNullable<Awaited<ReturnType<typeof readDiscoveryCheckpoint>>>,
+  args: Arguments,
+  statePath: string
+): Promise<void> {
+  if (checkpoint.schemaVersion !== 3) {
+    throw new Error('Accept-gap requires a v3 discovery checkpoint');
+  }
+  failureStage = 'verifying Helius mainnet';
+  const status = await client.status();
+  if (status.genesisHash !== SOLANA_MAINNET_GENESIS_HASH) {
+    throw new Error('Helius endpoint is not Solana mainnet');
+  }
+  const fromSlot = checkpoint.committedSlot + 1;
+  const toSlot = status.finalizedSlot;
+  if (toSlot < fromSlot) {
+    await writeOutput({
+      mode: 'accept-gap', dryRun: args.dryRun, network: 'solana-mainnet',
+      fromSlot, toSlot: checkpoint.committedSlot, skippedSlots: 0,
+      checkpoint: 'already-complete', safety: safety()
+    });
+    return;
+  }
+  if (args.dryRun) {
+    await writeOutput({
+      mode: 'accept-gap', dryRun: true, network: 'solana-mainnet',
+      fromSlot, toSlot, skippedSlots: toSlot - checkpoint.committedSlot,
+      checkpoint: 'dry-run', safety: safety()
+    });
+    return;
+  }
+  failureStage = 'saving local checkpoint';
+  const now = new Date();
+  const next: DiscoveryCheckpointV3 = {
+    schemaVersion: 3,
+    network: 'solana-mainnet',
+    genesisHash: SOLANA_MAINNET_GENESIS_HASH,
+    updatedAt: now.toISOString(),
+    committedSlot: toSlot,
+    programs: checkpoint.programs,
+    legacy: checkpoint.legacy,
+    abandonedRanges: [
+      ...(checkpoint.abandonedRanges ?? []),
+      { at: now.toISOString(), fromSlot, toSlot, reason: 'operator-accepted' }
+    ]
+  };
+  await writeDiscoveryCheckpointV3(statePath, next);
+  await writeOutput({
+    mode: 'accept-gap', dryRun: false, network: 'solana-mainnet',
+    fromSlot, toSlot, skippedSlots: toSlot - checkpoint.committedSlot,
+    checkpoint: 'written', safety: safety()
+  });
 }
 
 async function resolveRange(
