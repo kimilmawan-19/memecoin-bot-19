@@ -119,6 +119,7 @@ const SAFE_FAILURES = new Set([
   'Discovery stream buffer limit reached; review required',
   'Discovery stream health check failed',
   'Discovery stream audit failed',
+  'Discovery stream status write failed',
   'Discovery stream already stopped',
   'Invalid discovery audit range',
   'Parsed Streams audit mismatch; review required',
@@ -131,6 +132,7 @@ const SAFE_FAILURES = new Set([
   'Invalid --daily-credit-cap value',
   'Invalid --max-runtime-minutes value',
   'Invalid --max-consecutive-discards value',
+  'Invalid --status-interval-seconds value',
   'Invalid finalized slot'
 ]);
 

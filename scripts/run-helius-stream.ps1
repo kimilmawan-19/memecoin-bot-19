@@ -21,6 +21,8 @@ param(
   [int]$MaxRuntimeMinutes = 0,
   [ValidateRange(1, 10000)]
   [int]$MaxConsecutiveDiscards = 25,
+  [ValidateRange(15, 7200)]
+  [int]$StatusIntervalSeconds = 300,
   [string]$StatePath = ''
 )
 
@@ -60,7 +62,8 @@ try {
     '--audit-max-credits', $AuditMaxCredits,
     '--scope', $Scope,
     '--daily-credit-cap', $DailyCreditCap,
-    '--max-consecutive-discards', $MaxConsecutiveDiscards
+    '--max-consecutive-discards', $MaxConsecutiveDiscards,
+    '--status-interval-seconds', $StatusIntervalSeconds
   )
   if ($MaxRuntimeMinutes -gt 0) { $arguments += @('--max-runtime-minutes', $MaxRuntimeMinutes) }
   if ($StatePath) { $arguments += @('--state-path', $StatePath) }

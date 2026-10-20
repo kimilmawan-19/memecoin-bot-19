@@ -27,6 +27,7 @@ type Arguments = Readonly<{
   dailyCreditCap: number;
   maxRuntimeMinutes: number;
   maxConsecutiveDiscards: number;
+  statusIntervalSeconds: number;
 }>;
 
 let failureStage = 'starting';
@@ -169,16 +170,30 @@ async function main(): Promise<void> {
       });
     }, args.auditIntervalMinutes * 60_000);
 
+    let statusTimer: ReturnType<typeof setInterval> | null = null;
     try {
-      await session.start();
+      const activeSession = session;
+      await activeSession.start();
       await writeOutput({
         mode: 'stream-ready',
         network: 'solana-mainnet',
         scope: args.scope,
-        ...session.status(),
+        ...activeSession.status(),
         dailyCreditCap: args.dailyCreditCap,
         safety: safety()
       });
+      statusTimer = setInterval(() => {
+        writeOutput({
+          mode: 'stream-status',
+          network: 'solana-mainnet',
+          ...activeSession.status(),
+          dailyCreditCap: args.dailyCreditCap,
+          safety: safety()
+        }).catch((error: unknown) => {
+          void activeSession.stop();
+          rejectDone(error instanceof Error ? error : new Error('Discovery stream status write failed'));
+        });
+      }, args.statusIntervalSeconds * 1_000);
       if (args.maxRuntimeMinutes > 0) {
         runtimeTimer = setTimeout(stop, args.maxRuntimeMinutes * 60_000);
       }
@@ -186,10 +201,11 @@ async function main(): Promise<void> {
       await writeOutput({
         mode: 'stream-stopped',
         network: 'solana-mainnet',
-        ...session.status(),
+        ...activeSession.status(),
         safety: safety()
       });
     } finally {
+      if (statusTimer) clearInterval(statusTimer);
       if (runtimeTimer) clearTimeout(runtimeTimer);
       clearInterval(health);
       clearInterval(audit);
@@ -211,6 +227,7 @@ function parseArguments(argv: readonly string[]): Arguments {
   let dailyCreditCap = 50_000;
   let maxRuntimeMinutes = 0;
   let maxConsecutiveDiscards = 25;
+  let statusIntervalSeconds = 300;
   for (let index = 0; index < argv.length; index++) {
     const argument = argv[index];
     if (argument === '--max-gap-slots') {
@@ -239,6 +256,8 @@ function parseArguments(argv: readonly string[]): Arguments {
       maxRuntimeMinutes = parseInteger(argv[++index], '--max-runtime-minutes');
     } else if (argument === '--max-consecutive-discards') {
       maxConsecutiveDiscards = parseInteger(argv[++index], '--max-consecutive-discards');
+    } else if (argument === '--status-interval-seconds') {
+      statusIntervalSeconds = parseInteger(argv[++index], '--status-interval-seconds');
     } else {
       throw new Error('Invalid stream command arguments');
     }
@@ -252,13 +271,15 @@ function parseArguments(argv: readonly string[]): Arguments {
       auditMaxCredits < 1 || auditMaxCredits > 1_000_000 ||
       dailyCreditCap < 1 || dailyCreditCap > 1_000_000_000 ||
       maxRuntimeMinutes < 0 || maxRuntimeMinutes > 1_440 ||
-      maxConsecutiveDiscards < 1 || maxConsecutiveDiscards > 10_000) {
+      maxConsecutiveDiscards < 1 || maxConsecutiveDiscards > 10_000 ||
+      statusIntervalSeconds < 15 || statusIntervalSeconds > 7_200) {
     throw new Error('Invalid stream command arguments');
   }
   return {
     maxGapSlots, maxGapCredits, pageLimit,
     auditIntervalMinutes, auditSlots, auditLagSlots, auditMaxCredits,
-    statePath, scope, dailyCreditCap, maxRuntimeMinutes, maxConsecutiveDiscards
+    statePath, scope, dailyCreditCap, maxRuntimeMinutes, maxConsecutiveDiscards,
+    statusIntervalSeconds
   };
 }
 

@@ -91,6 +91,7 @@ export class DiscoveryStreamSession {
   private lastCommitAt = 0;
   private discardedTotal = 0;
   private consecutiveDiscards = 0;
+  private readonly discardCounts = new Map<string, number>();
   private readonly maxConsecutiveDiscards: number;
 
   constructor(client: StreamClientPort, options: StreamSessionOptions) {
@@ -291,13 +292,15 @@ export class DiscoveryStreamSession {
     pendingHints: number;
     creditsUsed: number;
     discarded: number;
+    discardCounts: Readonly<Record<string, number>>;
   }> {
     return {
       committedSlot: this.committedSlot,
       observedSlot: this.observedSlot,
       pendingHints: this.hints.size,
       creditsUsed: this.options.budget?.used() ?? 0,
-      discarded: this.discardedTotal
+      discarded: this.discardedTotal,
+      discardCounts: Object.fromEntries(this.discardCounts)
     };
   }
 
@@ -389,6 +392,9 @@ export class DiscoveryStreamSession {
           // outcome; only sustained discarding signals parser/catalog drift.
           this.discardedTotal++;
           this.consecutiveDiscards++;
+          const source = hint.program === PUMP_PROGRAM ? 'pumpfun' : 'raydium-cpmm';
+          const key = `${source}:${hint.instructionName}`;
+          this.discardCounts.set(key, (this.discardCounts.get(key) ?? 0) + 1);
           if (this.consecutiveDiscards > this.maxConsecutiveDiscards) {
             throw new Error('Discovery stream discard limit reached; review required');
           }

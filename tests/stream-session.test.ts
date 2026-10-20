@@ -351,6 +351,7 @@ test('stream session discards out-of-scope hints and keeps advancing', async () 
   assert.deepEqual(errors, []);
   assert.equal(checkpoints.at(-1)?.committedSlot, item.slot + 1);
   assert.equal(session.status().discarded, 1);
+  assert.deepEqual(session.status().discardCounts, { 'pumpfun:migrate': 1 });
   await session.stop();
 });
 
