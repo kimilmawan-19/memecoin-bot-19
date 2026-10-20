@@ -246,6 +246,20 @@ class JsonRpcSocket {
     });
   }
 
+  // App-level keepalive: Helius documents protocol-level pings as NOT resetting
+  // the 10-minute idle timer, so we send an occasional client message instead.
+  // The (likely) 'method not found' reply carries an id we never registered as
+  // pending, so onMessage ignores it.
+  keepalive(): boolean {
+    if (!this.opened || this.closed) return false;
+    try {
+      this.socket.send(JSON.stringify({ jsonrpc: '2.0', id: this.nextId++, method: 'ping' }));
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   close(): void {
     if (this.closed) return;
     this.finish(1000);
@@ -317,16 +331,46 @@ class JsonRpcSocket {
 export class HeliusParsedStreamsClient {
   private readonly apiKey: string;
   private readonly factory: WebSocketFactory;
+  private readonly keepaliveMs: number;
+  private keepaliveTimer: ReturnType<typeof setInterval> | null = null;
   private socket: JsonRpcSocket | null = null;
   private readonly subscriptions = new Map<number, string>();
   private notificationHandler: ((notification: ParsedStreamNotification) => void) | null = null;
   private closeHandler: ((code: number) => void) | null = null;
   private faultHandler: ((error: Error) => void) | null = null;
 
-  constructor(apiKey: string, factory: WebSocketFactory = defaultWebSocketFactory) {
+  constructor(
+    apiKey: string,
+    factory: WebSocketFactory = defaultWebSocketFactory,
+    options: Readonly<{ keepaliveMs?: number }> = {}
+  ) {
     validateApiKey(apiKey);
+    const keepaliveMs = options.keepaliveMs ?? 0;
+    // Production floor (>=60s) is enforced by the CLI; the client only guards
+    // against pathological spam.
+    if (keepaliveMs !== 0 && (!Number.isInteger(keepaliveMs) || keepaliveMs < 50 || keepaliveMs > 600_000)) {
+      throw new Error('Invalid keepalive interval');
+    }
     this.apiKey = apiKey;
     this.factory = factory;
+    this.keepaliveMs = keepaliveMs;
+  }
+
+  keepalivePending(): boolean {
+    return this.keepaliveMs > 0 && this.keepaliveTimer === null;
+  }
+
+  private startKeepalive(socket: JsonRpcSocket): void {
+    this.stopKeepalive();
+    if (this.keepaliveMs === 0) return;
+    this.keepaliveTimer = setInterval(() => {
+      socket.keepalive();
+    }, this.keepaliveMs);
+  }
+
+  private stopKeepalive(): void {
+    if (this.keepaliveTimer) clearInterval(this.keepaliveTimer);
+    this.keepaliveTimer = null;
   }
 
   async connect(): Promise<void> {
@@ -349,12 +393,14 @@ export class HeliusParsedStreamsClient {
       }
     });
     socket.onClose((code) => {
+      this.stopKeepalive();
       this.socket = null;
       this.subscriptions.clear();
       this.closeHandler?.(code);
     });
     socket.onFault((error) => this.faultHandler?.(error));
     await socket.connect();
+    this.startKeepalive(socket);
   }
 
   onNotification(handler: (notification: ParsedStreamNotification) => void): void {
@@ -384,6 +430,7 @@ export class HeliusParsedStreamsClient {
   }
 
   close(): void {
+    this.stopKeepalive();
     this.socket?.close();
     this.socket = null;
     this.subscriptions.clear();

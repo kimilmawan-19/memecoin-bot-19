@@ -21,6 +21,10 @@ param(
   [int]$MaxRuntimeMinutes = 0,
   [ValidateRange(1, 10000)]
   [int]$MaxConsecutiveDiscards = 25,
+  [ValidateRange(0, 600)]
+  [int]$KeepaliveSeconds = 240,
+  [ValidateRange(1, 50)]
+  [int]$MaxReconnectAttempts = 10,
   [ValidateRange(15, 7200)]
   [int]$StatusIntervalSeconds = 300,
   [string]$JournalPath = '',
@@ -64,6 +68,8 @@ try {
     '--scope', $Scope,
     '--daily-credit-cap', $DailyCreditCap,
     '--max-consecutive-discards', $MaxConsecutiveDiscards,
+    '--keepalive-seconds', $KeepaliveSeconds,
+    '--max-reconnect-attempts', $MaxReconnectAttempts,
     '--status-interval-seconds', $StatusIntervalSeconds
   )
   if ($MaxRuntimeMinutes -gt 0) { $arguments += @('--max-runtime-minutes', $MaxRuntimeMinutes) }

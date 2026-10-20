@@ -12,6 +12,7 @@ const tx = fixture.cases[0] as { signature: string; slot: number };
 
 class FakeWebSocket implements WebSocketLike {
   readyState = 0;
+  readonly sent: Record<string, unknown>[] = [];
   onSend: ((request: Record<string, unknown>, socket: FakeWebSocket) => void) | null = null;
   private readonly listeners = new Map<string, Set<(event: WebSocketEvent) => void>>();
 
@@ -36,6 +37,7 @@ class FakeWebSocket implements WebSocketLike {
 
   send(data: string): void {
     const request = JSON.parse(data) as Record<string, unknown>;
+    this.sent.push(request);
     this.onSend?.(request, this);
   }
 
@@ -152,6 +154,23 @@ test('parsed stream subscriptions normalize matched notifications and reject for
   assert.equal(faults.length, 1);
   assert.match(faults[0].message, /Invalid Parsed Streams notification/);
   client.close();
+});
+
+test('client sends app-level keepalive pings and reports pending when closed', async () => {
+  let socket: FakeWebSocket | null = null;
+  const factory = (url: string): FakeWebSocket => {
+    assert.equal(new URL(url).hostname, 'beta.helius-rpc.com');
+    const created = new FakeWebSocket();
+    socket = created;
+    return created;
+  };
+  const client = new HeliusParsedStreamsClient('local-test-key', factory, { keepaliveMs: 60 });
+  await client.connect();
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  assert.ok(socket!.sent.some((message) => message.method === 'ping'));
+  assert.equal(client.keepalivePending(), false);
+  client.close();
+  assert.equal(client.keepalivePending(), true);
 });
 
 test('parsed stream filters reject empty instruction lists before sending', async () => {

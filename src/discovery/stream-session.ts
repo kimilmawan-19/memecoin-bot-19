@@ -16,6 +16,7 @@ export interface StreamClientPort {
   onFault(handler: (error: Error) => void): void;
   close(): void;
   describeProgram(program: string): Promise<ProgramDescription>;
+  keepalivePending?(): boolean;
 }
 
 export type StreamAuditResult = Readonly<{
@@ -49,6 +50,7 @@ export interface StreamSessionOptions {
   auditSlots?: number;
   auditLagSlots?: number;
   autoReconnect?: boolean;
+  maxReconnectAttempts?: number;
   scope?: 'all' | 'graduated';
   budget?: CreditBudget;
   maxConsecutiveDiscards?: number;
@@ -85,6 +87,12 @@ export class DiscoveryStreamSession {
   private stopped = false;
   private reconnecting = false;
   private reconnectAttempt = 0;
+  private gapBudgetExceeded = false;
+  private lastCloseCode: number | null = null;
+  private readonly closeCounts = new Map<string, number>();
+  private gapScans = 0;
+  private gapCredits = 0;
+  private readonly maxReconnectAttempts: number;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private legacy: DiscoveryCheckpointV3['legacy'];
   private abandonedRanges: AbandonedRange[];
@@ -109,6 +117,11 @@ export class DiscoveryStreamSession {
     this.maxConsecutiveDiscards = options.maxConsecutiveDiscards ?? 25;
     if (!Number.isInteger(this.maxConsecutiveDiscards) || this.maxConsecutiveDiscards < 1) {
       throw new Error('Invalid discovery discard limit');
+    }
+    this.maxReconnectAttempts = options.maxReconnectAttempts ?? 10;
+    if (!Number.isInteger(this.maxReconnectAttempts) || this.maxReconnectAttempts < 1 ||
+        this.maxReconnectAttempts > 50) {
+      throw new Error('Invalid discovery reconnect attempts');
     }
     this.committedSlot = options.checkpoint?.committedSlot ?? 0;
     this.lastWrittenSlot = this.committedSlot;
@@ -225,16 +238,42 @@ export class DiscoveryStreamSession {
     if (this.stopped || this.reconnecting) return;
     this.reconnecting = true;
     this.paused = true;
+    this.gapBudgetExceeded = false;
+    let lastError: unknown = null;
     try {
-      await this.client.connect();
-      this.connected = true;
-      this.reconnectAttempt = 0;
-      await this.subscribeAll();
-      const head = await this.finalizedSlot();
-      if (head < this.committedSlot) throw new Error('Invalid finalized slot');
-      await this.reconcileGap(this.committedSlot + 1, head);
-      this.paused = false;
-      await this.drain();
+      for (let attempt = 0; attempt < this.maxReconnectAttempts; attempt++) {
+        try {
+          await this.client.connect();
+          this.connected = true;
+          this.reconnectAttempt = 0;
+          await this.subscribeAll();
+          const head = await this.finalizedSlot();
+          if (head < this.committedSlot) throw new Error('Invalid finalized slot');
+          await this.reconcileGap(this.committedSlot + 1, head);
+          this.paused = false;
+          await this.drain();
+          return;
+        } catch (error) {
+          lastError = error;
+          this.connected = false;
+          try {
+            this.client.close();
+          } catch {
+            // The connection is already being discarded.
+          }
+          const message = error instanceof Error ? error.message : '';
+          // Terminal conditions that a retry cannot fix.
+          if (this.gapBudgetExceeded ||
+              message === 'Invalid finalized slot' ||
+              message === 'Discovery credit cap reached; review required') {
+            throw error;
+          }
+          if (attempt + 1 < this.maxReconnectAttempts) {
+            await this.sleep(Math.min(1_000 * 2 ** attempt, 30_000));
+          }
+        }
+      }
+      throw lastError instanceof Error ? lastError : new Error('Parsed Streams connection failed');
     } finally {
       this.reconnecting = false;
     }
@@ -301,6 +340,11 @@ export class DiscoveryStreamSession {
     creditsUsed: number;
     discarded: number;
     discardCounts: Readonly<Record<string, number>>;
+    lastCloseCode: number | null;
+    closeCounts: Readonly<Record<string, number>>;
+    gapScans: number;
+    gapCredits: number;
+    keepalivePending: boolean;
   }> {
     return {
       committedSlot: this.committedSlot,
@@ -308,7 +352,12 @@ export class DiscoveryStreamSession {
       pendingHints: this.hints.size,
       creditsUsed: this.options.budget?.used() ?? 0,
       discarded: this.discardedTotal,
-      discardCounts: Object.fromEntries(this.discardCounts)
+      discardCounts: Object.fromEntries(this.discardCounts),
+      lastCloseCode: this.lastCloseCode,
+      closeCounts: Object.fromEntries(this.closeCounts),
+      gapScans: this.gapScans,
+      gapCredits: this.gapCredits,
+      keepalivePending: this.client.keepalivePending?.() ?? false
     };
   }
 
@@ -447,9 +496,12 @@ export class DiscoveryStreamSession {
     const maxCredits = this.options.maxGapCredits ?? 20_000;
     const estimate = estimateReconcileCredits(slots, 100, this.options.pageLimit ?? 500);
     if (slots > maxSlots || estimate.credits > maxCredits) {
+      this.gapBudgetExceeded = true;
       throw new Error('Discovery gap exceeds configured budget; review required');
     }
     const result = await this.options.reconcile(fromSlot, toSlot);
+    this.gapScans++;
+    this.gapCredits += result.estimatedCredits;
     await this.chargeCredits(result.estimatedCredits);
     this.recordObserved(result.events);
     if (result.events.length > 0) {
@@ -532,6 +584,9 @@ export class DiscoveryStreamSession {
   }
 
   private onClose(code: number): void {
+    this.lastCloseCode = code;
+    const key = String(code);
+    this.closeCounts.set(key, (this.closeCounts.get(key) ?? 0) + 1);
     if (this.stopped) return;
     this.connected = false;
     this.paused = true;

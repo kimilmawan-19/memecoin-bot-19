@@ -36,12 +36,17 @@ function fixtureInstructions(): unknown[] {
 
 class FakeClient implements StreamClientPort {
   connectCalls = 0;
+  connectFailures = 0;
   subscriptions: ParsedStreamsFilter[] = [];
   notificationHandler: ((notification: ParsedStreamNotification) => void) | null = null;
   closeHandler: ((code: number) => void) | null = null;
   faultHandler: ((error: Error) => void) | null = null;
 
   async connect(): Promise<void> {
+    if (this.connectFailures > 0) {
+      this.connectFailures--;
+      throw new Error('Parsed Streams connection failed');
+    }
     this.connectCalls++;
   }
 
@@ -319,6 +324,76 @@ test('stream session stops when the daily credit cap is reached', async () => {
   assert.equal(used, 2);
   assert.equal(errors.length, 1);
   assert.match(errors[0].message, /credit cap reached/);
+  await session.stop();
+});
+
+test('session records close codes and counts for churn diagnostics', async () => {
+  const client = new FakeClient();
+  const errors: Error[] = [];
+  const session = new DiscoveryStreamSession(client, {
+    checkpoint: checkpoint(item.slot),
+    verify: async () => null,
+    finalizedSlot: async () => item.slot,
+    reconcile: async () => ({ events: [], pages: 0, transactionsRead: 0, estimatedCredits: 0 }),
+    writeCheckpoint: async () => {},
+    onBatch: () => {},
+    onError: (error) => { errors.push(error); },
+    now: () => new Date('2026-10-19T00:00:00.000Z'),
+    sleep: async () => {},
+    autoReconnect: false
+  });
+  await session.start();
+  client.closeHandler?.(1000);
+  client.closeHandler?.(1000);
+  const status = session.status();
+  assert.equal(status.lastCloseCode, 1000);
+  assert.deepEqual(status.closeCounts, { '1000': 2 });
+  assert.match(errors[0]?.message ?? '', /disconnected/);
+});
+
+test('reconnect retries transient connect failures before resuming', async () => {
+  const client = new FakeClient();
+  const errors: Error[] = [];
+  const session = new DiscoveryStreamSession(client, {
+    checkpoint: checkpoint(item.slot),
+    verify: async () => null,
+    finalizedSlot: async () => item.slot,
+    reconcile: async () => ({ events: [], pages: 0, transactionsRead: 0, estimatedCredits: 0 }),
+    writeCheckpoint: async () => {},
+    onBatch: () => {},
+    onError: (error) => { errors.push(error); },
+    now: () => new Date('2026-10-19T00:00:00.000Z'),
+    sleep: async () => {},
+    maxReconnectAttempts: 3,
+    autoReconnect: false
+  });
+  await session.start();
+  client.connectFailures = 2;
+  await session.reconnect();
+  assert.equal(client.connectCalls, 2);
+  assert.equal(client.subscriptions.length, 6);
+  assert.deepEqual(errors, []);
+  await session.stop();
+});
+
+test('reconnect eventually fails after exhausting its attempts', async () => {
+  const client = new FakeClient();
+  const session = new DiscoveryStreamSession(client, {
+    checkpoint: checkpoint(item.slot),
+    verify: async () => null,
+    finalizedSlot: async () => item.slot,
+    reconcile: async () => ({ events: [], pages: 0, transactionsRead: 0, estimatedCredits: 0 }),
+    writeCheckpoint: async () => {},
+    onBatch: () => {},
+    onError: () => {},
+    now: () => new Date('2026-10-19T00:00:00.000Z'),
+    sleep: async () => {},
+    maxReconnectAttempts: 3,
+    autoReconnect: false
+  });
+  await session.start();
+  client.connectFailures = 999;
+  await assert.rejects(session.reconnect(), /connection failed/);
   await session.stop();
 });
 

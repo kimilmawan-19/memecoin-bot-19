@@ -31,6 +31,8 @@ type Arguments = Readonly<{
   maxConsecutiveDiscards: number;
   statusIntervalSeconds: number;
   journalPath: string | null;
+  keepaliveSeconds: number;
+  maxReconnectAttempts: number;
 }>;
 
 let failureStage = 'starting';
@@ -46,7 +48,9 @@ async function main(): Promise<void> {
   }
 
   const rpc = new HeliusReadOnlyClient(apiKey);
-  const streams = new HeliusParsedStreamsClient(apiKey);
+  const streams = new HeliusParsedStreamsClient(apiKey, undefined, {
+    keepaliveMs: args.keepaliveSeconds > 0 ? args.keepaliveSeconds * 1_000 : 0
+  });
   const statePath = args.statePath ?? defaultStatePath;
   const lockPath = `${statePath}.lock`;
   let session: DiscoveryStreamSession | null = null;
@@ -100,6 +104,7 @@ async function main(): Promise<void> {
       scope: args.scope,
       budget,
       maxConsecutiveDiscards: args.maxConsecutiveDiscards,
+      maxReconnectAttempts: args.maxReconnectAttempts,
       auditSlots: args.auditSlots,
       auditLagSlots: args.auditLagSlots,
       auditReconcile: (fromSlot, toSlot) => reconcileSlotRange(rpc, fromSlot, toSlot, {
@@ -238,6 +243,8 @@ function parseArguments(argv: readonly string[]): Arguments {
   let maxConsecutiveDiscards = 25;
   let statusIntervalSeconds = 300;
   let journalPath: string | null = null;
+  let keepaliveSeconds = 240;
+  let maxReconnectAttempts = 10;
   for (let index = 0; index < argv.length; index++) {
     const argument = argv[index];
     if (argument === '--max-gap-slots') {
@@ -270,6 +277,10 @@ function parseArguments(argv: readonly string[]): Arguments {
       statusIntervalSeconds = parseInteger(argv[++index], '--status-interval-seconds');
     } else if (argument === '--journal-path') {
       journalPath = parsePath(argv[++index], '--journal-path');
+    } else if (argument === '--keepalive-seconds') {
+      keepaliveSeconds = parseInteger(argv[++index], '--keepalive-seconds');
+    } else if (argument === '--max-reconnect-attempts') {
+      maxReconnectAttempts = parseInteger(argv[++index], '--max-reconnect-attempts');
     } else {
       throw new Error('Invalid stream command arguments');
     }
@@ -284,14 +295,16 @@ function parseArguments(argv: readonly string[]): Arguments {
       dailyCreditCap < 1 || dailyCreditCap > 1_000_000_000 ||
       maxRuntimeMinutes < 0 || maxRuntimeMinutes > 1_440 ||
       maxConsecutiveDiscards < 1 || maxConsecutiveDiscards > 10_000 ||
-      statusIntervalSeconds < 15 || statusIntervalSeconds > 7_200) {
+      statusIntervalSeconds < 15 || statusIntervalSeconds > 7_200 ||
+      (keepaliveSeconds !== 0 && (keepaliveSeconds < 60 || keepaliveSeconds > 600)) ||
+      maxReconnectAttempts < 1 || maxReconnectAttempts > 50) {
     throw new Error('Invalid stream command arguments');
   }
   return {
     maxGapSlots, maxGapCredits, pageLimit,
     auditIntervalMinutes, auditSlots, auditLagSlots, auditMaxCredits,
     statePath, scope, dailyCreditCap, maxRuntimeMinutes, maxConsecutiveDiscards,
-    statusIntervalSeconds, journalPath
+    statusIntervalSeconds, journalPath, keepaliveSeconds, maxReconnectAttempts
   };
 }
 
