@@ -1,4 +1,5 @@
-import { mkdir, open, readFile, rename, rm } from 'node:fs/promises';
+import { mkdir, open, readFile, rename, rm, stat } from 'node:fs/promises';
+import { uptime } from 'node:os';
 import { dirname } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { PUMP_PROGRAM, RAYDIUM_CPMM_PROGRAM } from './parse-transaction.ts';
@@ -221,21 +222,69 @@ export async function withDiscoveryCursorLock<T>(path: string, action: () => Pro
   } catch {
     throw new Error('Unable to create local discovery lock');
   }
-  let handle: Awaited<ReturnType<typeof open>>;
-  try {
-    handle = await open(path, 'wx', 0o600);
-  } catch (error) {
-    if (error && typeof error === 'object' && 'code' in error && error.code === 'EEXIST') {
-      throw new Error('Discovery poll is already running or a stale local lock needs review');
+  let handle: Awaited<ReturnType<typeof open>> | undefined;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      handle = await open(path, 'wx', 0o600);
+      break;
+    } catch (error) {
+      if (!error || typeof error !== 'object' || (error as { code?: string }).code !== 'EEXIST') {
+        throw new Error('Unable to create local discovery lock');
+      }
+      // One recovery attempt: steal the lock only when its holder is provably
+      // dead (created before the current boot, or recorded PID gone).
+      if (attempt === 1 || !(await tryStealStaleLock(path))) {
+        throw new Error('Discovery poll is already running or a stale local lock needs review');
+      }
     }
-    throw new Error('Unable to create local discovery lock');
   }
+  if (!handle) throw new Error('Unable to create local discovery lock');
   try {
     await handle.writeFile(`${JSON.stringify({ pid: process.pid, startedAt: new Date().toISOString() })}\n`);
     return await action();
   } finally {
     await handle.close().catch(() => {});
     await rm(path, { force: true }).catch(() => {});
+  }
+}
+
+const MIN_STEAL_AGE_MS = 120_000;
+
+async function tryStealStaleLock(path: string): Promise<boolean> {
+  let mtimeMs: number;
+  try {
+    mtimeMs = (await stat(path)).mtimeMs;
+  } catch {
+    return false;
+  }
+  // Anything created before the current boot cannot have a live holder:
+  // the reboot killed it. Unattended machines must recover from hard power loss.
+  const bootMs = Date.now() - Math.max(0, Math.floor(uptime() * 1000));
+  if (mtimeMs < bootMs) {
+    await rm(path, { force: true });
+    return true;
+  }
+  let info: Record<string, unknown>;
+  try {
+    info = JSON.parse(await readFile(path, 'utf8')) as Record<string, unknown>;
+  } catch {
+    return false; // Unreadable lock: keep the manual-review rule.
+  }
+  if (typeof info.pid !== 'number' || typeof info.startedAt !== 'string') return false;
+  const startedMs = Date.parse(info.startedAt);
+  if (!Number.isSafeInteger(startedMs)) return false;
+  if (Date.now() - startedMs < MIN_STEAL_AGE_MS) return false; // young lock: race-safe
+  if (processAlive(info.pid)) return false;
+  await rm(path, { force: true });
+  return true;
+}
+
+function processAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'EPERM';
   }
 }
 

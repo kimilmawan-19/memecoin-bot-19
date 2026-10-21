@@ -94,3 +94,29 @@ test('discovery checkpoint lock blocks concurrent runs and releases after comple
     await rm(directory, { recursive: true, force: true });
   }
 });
+
+test('stale locks are stolen only when the holder is provably dead', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'helius-lock-'));
+  const path = join(directory, 'poll.lock');
+  try {
+    // Dead recorded PID with an old startedAt: the next run recovers itself.
+    await writeFile(path, JSON.stringify({
+      pid: 4_294_967_295, startedAt: new Date(Date.now() - 3_600_000).toISOString()
+    }), 'utf8');
+    assert.equal(await withDiscoveryCursorLock(path, async () => 'stolen'), 'stolen');
+
+    // Alive recorded PID: refused even with an old startedAt (conservative).
+    await writeFile(path, JSON.stringify({
+      pid: process.pid, startedAt: new Date(Date.now() - 3_600_000).toISOString()
+    }), 'utf8');
+    await assert.rejects(withDiscoveryCursorLock(path, async () => 'overlap'),
+      /already running or a stale local lock needs review/);
+
+    // Unreadable lock: manual-review rule stays.
+    await writeFile(path, 'not-json', 'utf8');
+    await assert.rejects(withDiscoveryCursorLock(path, async () => 'overlap'),
+      /already running or a stale local lock needs review/);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});

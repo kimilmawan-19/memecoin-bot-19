@@ -46,12 +46,14 @@ param(
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $streamScript = Join-Path $PSScriptRoot 'run-helius-stream.ps1'
 $reconcileScript = Join-Path $PSScriptRoot 'run-helius-reconcile.ps1'
-foreach ($requiredScript in @($streamScript, $reconcileScript)) {
+$markerHelper = Join-Path $PSScriptRoot 'stream-loop-marker.ps1'
+foreach ($requiredScript in @($streamScript, $reconcileScript, $markerHelper)) {
   if (-not (Test-Path $requiredScript)) {
     Write-Error "Required script not found: $requiredScript"
     exit 2
   }
 }
+. $markerHelper
 
 # Forward only stream parameters the caller actually bound, so the inner
 # script's own defaults stay authoritative.
@@ -67,6 +69,7 @@ foreach ($name in $streamParamNames) {
 }
 
 if (-not $LoopLogDirectory) { $LoopLogDirectory = Join-Path $repoRoot 'data\stream-loop' }
+$markerPath = Join-Path $LoopLogDirectory 'loop-stop.json'
 
 function Format-StreamParams {
   param([hashtable]$Values)
@@ -90,20 +93,39 @@ if ($DryRun) {
   exit 0
 }
 
-function Get-TerminalReason {
+function Get-TerminalCode {
   param([string]$Path)
   if (-not (Test-Path $Path)) { return '' }
   $content = Get-Content -Path $Path -Raw
-  if ($content -match 'credit cap reached') { return 'daily credit cap reached; wait for the UTC day rollover' }
-  if ($content -match 'audit mismatch') { return 'audit mismatch; evidence review required before continuing' }
-  if ($content -match 'stale local lock|already running') { return 'cursor lock held or stale; never auto-delete, inspect manually' }
-  if ($content -match 'Node\.js 24') { return 'node version check failed' }
+  if ($content -match 'credit cap reached') { return 'credit-cap' }
+  if ($content -match 'audit mismatch') { return 'audit-mismatch' }
+  if ($content -match 'stale local lock|already running') { return 'stale-lock' }
+  if ($content -match 'Node\.js 24') { return 'node-version' }
   return ''
+}
+
+function Get-TerminalMessage {
+  param([string]$Code)
+  if ($Code -eq 'credit-cap') { return 'daily credit cap reached; wait for the UTC day rollover' }
+  if ($Code -eq 'audit-mismatch') { return 'audit mismatch; evidence review required before continuing' }
+  if ($Code -eq 'stale-lock') { return 'cursor lock held or stale; never auto-delete, inspect manually' }
+  if ($Code -eq 'node-version') { return 'node version check failed' }
+  return $Code
 }
 
 if (-not (Test-Path $LoopLogDirectory)) {
   New-Item -ItemType Directory -Path $LoopLogDirectory -Force | Out-Null
 }
+
+# Stop-marker gate: a terminal reason recorded by an earlier iteration keeps
+# the loop down (and the watchdog from restarting it) until it self-expires
+# at the next UTC day (credit-cap, max-restarts) or a human deletes it.
+if (Test-StreamLoopStopMarkerActive -Path $markerPath -UtcNow (Get-Date).ToUniversalTime()) {
+  $activeMarker = Get-StreamLoopStopMarker $markerPath
+  Write-Output "LOOP: stop marker active (reason=$($activeMarker.reason) since $($activeMarker.at)). Remove $markerPath to allow restarts."
+  exit 1
+}
+Clear-StreamLoopStopMarker -Path $markerPath
 
 $iteration = 0
 $consecutiveFastFailures = 0
@@ -112,6 +134,7 @@ while ($true) {
   $iteration++
   if ($iteration -gt $MaxRestarts) {
     Write-Output "LOOP: reached MaxRestarts ($MaxRestarts); giving up - human review required."
+    Set-StreamLoopStopMarker -Path $markerPath -Reason 'max-restarts'
     exit 1
   }
 
@@ -128,9 +151,10 @@ while ($true) {
     & $reconcileScript -AcceptGap 2>&1 | Tee-Object -FilePath $iterationLog
   }
   if ($LASTEXITCODE -ne 0) {
-    $gapTerminal = Get-TerminalReason $iterationLog
-    if ($gapTerminal) {
-      Write-Output "LOOP: accept-gap failed terminally ($gapTerminal). Not restarting."
+    $gapCode = Get-TerminalCode $iterationLog
+    if ($gapCode) {
+      Write-Output "LOOP: accept-gap failed terminally ($(Get-TerminalMessage $gapCode)). Not restarting."
+      Set-StreamLoopStopMarker -Path $markerPath -Reason $gapCode
       exit 1
     }
     $gapFastPenalty = 1
@@ -148,22 +172,26 @@ while ($true) {
 
   if ($streamExit -eq 0) {
     Write-Output "LOOP: stream stopped cleanly after ${elapsed}s (runtime budget exhausted). Loop done."
+    Clear-StreamLoopStopMarker -Path $markerPath
     exit 0
   }
   if ($streamExit -eq 2) {
     Write-Output 'LOOP: stream rejected its configuration (exit 2) - terminal, no restart.'
+    Set-StreamLoopStopMarker -Path $markerPath -Reason 'config'
     exit 1
   }
 
-  $terminal = Get-TerminalReason $iterationLog
+  $terminal = Get-TerminalCode $iterationLog
   if ($terminal) {
-    Write-Output "LOOP: terminal condition detected ($terminal). Not restarting - human review required."
+    Write-Output "LOOP: terminal condition detected ($(Get-TerminalMessage $terminal)). Not restarting - human review required."
+    Set-StreamLoopStopMarker -Path $markerPath -Reason $terminal
     exit 1
   }
 
   if ($elapsed -lt 60) { $consecutiveFastFailures++ } else { $consecutiveFastFailures = 0 }
   if ($consecutiveFastFailures -ge 3) {
     Write-Output 'LOOP: stream failed within a minute three times in a row - stopping for human review.'
+    Set-StreamLoopStopMarker -Path $markerPath -Reason 'repeated-fast-failure'
     exit 1
   }
 
