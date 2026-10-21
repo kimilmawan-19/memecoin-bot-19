@@ -1,6 +1,6 @@
 # Memecoin Bot 19
 
-Fondasi bot Solana yang **belum bisa melakukan trading**. Versi ini menjalankan satu siklus observasi dari berkas contoh, memvalidasi data, menerapkan gerbang risiko deterministik, dan mencatat keputusan `SKIP`. CLI default tidak membuka koneksi jaringan atau LLM. Repo memiliki transport RPC baca-saja dan LLM opsional yang hanya aktif bila dibuat eksplisit; belum ada wallet, signer, SDK trading, atau transaksi.
+Fondasi bot Solana yang **belum bisa melakukan trading**. Versi ini menjalankan satu siklus observasi dari berkas contoh, memvalidasi data, menerapkan gerbang risiko deterministik, dan mencatat keputusan `SKIP`. CLI default tidak membuka koneksi jaringan atau LLM. Repo memiliki transport RPC baca-saja dan LLM opsional yang hanya aktif bila dibuat eksplisit; belum ada wallet, signer, SDK trading, atau transaksi. Sejak Phase 4, discovery berjalan **kontinu dan otonom** (stream → verifikasi → jurnal → cache candle → backtest offline) di bawah Windows Task Scheduler tanpa hak administrator; kondisi seluruh rantai dirangkum satu perintah `./scripts/status.ps1`. Eksekusi tetap tidak ada dan tetap memerlukan desain serta peninjauan terpisah.
 
 ## Menjalankan
 
@@ -91,3 +91,49 @@ Setiap hasil poll memuat `progress` per sumber (`pumpfun`, `raydium-cpmm`): `bac
 Di Windows, simpan kunci satu kali dengan `./scripts/save-helius-key.ps1` dari root repo. Kunci disimpan terenkripsi memakai DPAPI untuk akun Windows saat ini di `%LOCALAPPDATA%\MemecoinBot\helius-api-key.dpapi`; tidak ada kunci plaintext yang ditulis ke repo. Setelah itu skrip Helius memakainya otomatis. Untuk meminta input manual lagi, hapus cache dengan `./scripts/remove-helius-key.ps1`.
 
 `./scripts/run-helius-backfill.ps1` adalah jalur legacy dan sekarang menampilkan peringatan deprecation. Default-nya maksimal 20 poll dengan jeda 30 detik, berhenti saat checkpoint bukan `backfilling`, dan mencoba kembali `Discovery RPC unavailable` maksimal dua kali dengan jeda 60 detik. Batas dapat diatur dengan `-MaxRuns` (1–60), `-DelaySeconds` (10–300), dan `-RpcRetries` (0–5). Untuk backfill baru gunakan `helius:reconcile`; untuk discovery kontinu gunakan `helius:stream`.
+
+## Otonomi: loop, watchdog, scheduler (tanpa admin)
+
+Discovery tahan-banting dirakit dari tiga lapis, semuanya user-scoped (tidak ada instalasi mesin, tidak ada `HKLM`, tidak ada Program Files):
+
+1. **Loop supervisor** `scripts/run-helius-stream-loop.ps1` — tiap iterasi accept-gap lebih dulu (downtime dicatat di `abandonedRanges`, tidak pernah membayar backfill penuh) lalu menjalankan stream. Kematian transien (koneksi putus, rotasi server `1001` dari endpoint beta Helius) restart otomatis dengan backoff eksponensial. Loop berhenti untuk manusia (menulis **stop-marker** `data/stream-loop/loop-stop.json` berisi alasan + waktu) pada: cap kredit harian (`credit-cap`, kedaluwarsa otomatis saat hari UTC berganti ±07.00 WIB), `audit-mismatch`, `stale-lock`, `config`, `repeated-fast-failure`, `node-version`, atau `max-restarts` (auto-expire juga). Keluaran tiap iterasi ke `data/stream-loop/stream-loop-<utc>-iter<k>.log`.
+2. **Tiga Scheduled Task** via `scripts/install-scheduler.ps1` (idempoten `-Force`; hapus dengan `scripts/uninstall-scheduler.ps1`; trigger logon di-scope ke user — versi "semua user" menolak tanpa admin; repetisi butuh `Duration=P9999D` eksplisit di PS 5.1):
+   - **MemecoinBot Stream Watchdog** (`scripts/ensure-stream-loop.ps1`) — logon + delay 2 menit dan ulang tiap 15 menit: melaunch loop tersembunyi hanya bila tidak ada loop/stream hidup. Deteksi proses memakai bentuk argv persis (`src\helius-stream.ts`, `-File ...\run-helius-stream-loop.ps1`) dengan PID dicatat sebagai bukti; eksklusi teks probe supaya proses inspeksi/harness tidak pernah terhitung. Menghormati stop-marker. Fallback PATH node berurutan: node sistem → `%LOCALAPPDATA%\Programs\nodejs` → node runtime harness.
+   - **MemecoinBot Candle Harvest** — harian 07:15 menjalankan `scripts/run-harvest.ps1`.
+   - **MemecoinBot Data Backup** — harian 07:05 menjalankan `scripts/backup-data.ps1`.
+3. **Pemulihan state** — lock yang tertinggal akibat power-loss di-steal otomatis oleh `withDiscoveryCursorLock` hanya bila holder terbukti mati (dibuat sebelum boot terkini, atau PID mati dengan lock berumur >2 menit); lock milik proses hidup tetap ditolak tertutup. Replay lock diuji di `tests/discovery-cursor-store.test.ts`.
+
+Node.js ≥ 24 tidak tersedia via PATH di mesin ini dan MSI resminya menuntut admin; metode non-admin yang dipakai: **ZIP portable resmi nodejs.org** (diverifikasi SHA-256 terhadap `SHASUMS256.txt`) diekstrak ke `%LOCALAPPDATA%\Programs\nodejs` dan didaftarkan ke **PATH user** saja.
+
+Backup men-snapshot jurnal (dipotong ke newline utuh terakhir), checkpoint, ledger, dan cache candle ke luar repo — default `MyDocuments\memecoin-bot-backups` (bila folder itu tersinkron cloud, snapshot ikut naik; isinya hanya data on-chain publik). Gate integritas: setiap baris jurnal snapshot harus tetap terparsir sebelum snapshot dianggap sah; rotasi 14 snapshot + junction `latest`. Semua tulis atomik staging-then-move.
+
+Satu perintah kesehatan seluruh rantai: `./scripts/status.ps1` — read-only, menampilkan proses + node mana yang dipakai, marker, jadwal task, status stream terbaru, checkpoint + umur, jurnal, ledger, statistik cache candle, dan backup; `evidenceId`/signature lengkap tidak pernah dicetak.
+
+## Backtest offline (korpus → strategi)
+
+Seluruh jalur backtest **nol request jaringan**: membaca jurnal `discovered-events.jsonl` dan cache candle lokal.
+
+- **Loader kandidat** (`src/backtest/candles.ts`): hanya event ber-pool DEX yang bisa di-replay; pricing pra-kelulusan (bonding curve) di luar cakupan MVP — lihat [riset sumber data](docs/backtest-data-sources.md).
+- **Harvester** (`src/harvest-candles.ts`, `src/backtest/gecko.ts`): GET publik `api.geckoterminal.com` saja, pacing default 25 req/menit (maks 30), backoff 429/5xx, 404 → `missing`. Bentuk respons terverifikasi empiris 21 Okt 2026 (`attributes.ohlcv_list` numerik; `limit=1000`; docs lama `ohlcv` string juga diterima). **Kebijakan dua-pass**: fetch pertama setelah pool berumur `--min-pool-age-hours` (24), refresh ≤ sekali per `--refresh-hours` (24) selama jendela `--window-days` (7) terbuka, pass final setelah jendela tertutup; pool `missing`/`exhausted` (sejarah provider mulai setelah event — jendela takkan pernah tercover) tidak diminta lagi. `--dry-run` menampilkan rencana tanpa request.
+- **Cache** (`src/backtest/candle-store.ts`): `data/candles/<pool>/`, merge append-only per timestamp, tulis atomik tmp+rename, meta per pool; provider fail-tertutup — cache korup berarti `NO_DATA`, bukan seri parsial.
+- **Replay** (`src/backtest/replay.ts`): entry pada candle pertama setelah delay + slippage; exit `STOP`/`TARGET`/`MAX_HOLD` dengan stop didahulukan dalam satu candle (konservatif); fee dua arah; `NO_DATA` eksplisit; timestamp candle dan exit tercatat (`entryTimeMs`/`exitTimeMs`).
+- **Analitik & policy grid** (`src/backtest/analytics.ts`): kurva ekuitas realized-only + max drawdown, profit factor (null bila tanpa loss — bukan Infinity), expectancy USD, split `resolvedTrades` vs `earlyExitTrades` (kontaminasi `DATA_END` pada korpus muda terlihat, tidak tersembunyi), dan `runPolicyGrid` 8 policy baku (variasi stop × target × max-hold) dengan memoisasi — satu pembacaan store per (pool, window) untuk seluruh grid.
+
+Perintah (dari root repo utama; node sistem dipakai, tanpa DPAPI karena murni offline):
+
+```powershell
+node src/harvest-candles.ts --journal-path data\discovered-events.jsonl --candles-dir data\candles --dry-run   # rencana
+node src/harvest-candles.ts --journal-path data\discovered-events.jsonl --candles-dir data\candles              # harvest nyata (publik)
+node src/run-backtest.ts    --journal-path data\discovered-events.jsonl --candles-dir data\candles --grid      # bandingkan 8 exit policy
+```
+
+atau wrapper terjadwal `./scripts/run-harvest.ps1`. Suite penuh `node --test tests/*.test.ts` (171 tes, semuanya offline termasuk provider/gecko/store palsu dengan jam virtual) dan `pnpm typecheck` hijau pada commit terkini. **Peringatan interpretasi**: hasil grid minggu pertama belum bermakna statistik — sebagian kandidat `NO_DATA` (pool muda sengaja belum di-cache) dan `DATA_END` (posisi belum selesai saat cache berhenti); baca `analytics.resolvedTrades` dahulu sebelum menyimpulkan apa pun.
+
+## Yang harus dikerjakan ke depan
+
+1. **Siklus 24 jam pertama di bawah scheduler** (sedang berjalan): nilai keputusan ekonomi dari angka nyata — hasil `auditRecent` live pertama (interval 3 jam), `closeCounts`/`gapScans`, laju jurnal, biaya riil per hari.
+2. **Keputusan ekonomi Helius Free** berdasarkan data langkah 1: (A) terima jendela ±12 jam/hari dalam cap kredit, (B) increment rekonsiliasi gap via **RPC publik** (memangkas mayoritas biaya gap-scan; perlu prototipe + izin probe publik), atau (C) naik plan.
+3. **Backtest pertama yang berarti** (±7–8 hari lagi saat jendela angkatan pertama tertutup, dan korpus bertambah harian): jalankan `--grid` penuh, bandingkan expectancy vs biaya churn per policy, putuskan granularity (candle 5m cukup atau perlu 1m/Birdeye).
+4. **Enrichment risiko nol-kredit**: ekstrak mint/freeze-authority dari transaksi yang toh sudah terverifikasi di jalur stream (fakta risiko `UNKNOWN` hari ini bisa jadi data nyata tanpa kredit tambahan), lalu sambungkan gerbang Phase 6 ke kandidat jurnal.
+5. **Paper replay terpadu**: rakit jurnal → intelijen (Phase 5) → risk gate (Phase 6) → screener/manager (Phase 7–8) dalam mode replay dry-run penuh — **tetap tanpa wallet, signer, atau transaksi**; eksekusi live memerlukan desain dan peninjauan terpisah sesuai [audit arsitektur](docs/architecture-audit.md).
+6. **Item kecil menggantung**: aktifkan adapter GMGN (catatan kuota Phase 2) bila intelijen tambahan dibutuhkan; verifikasi retensi candle per granularity terhadap klaim provider; pertimbangkan backup kedua di luar OneDrive kantor bila kebijakan storage perlu.
