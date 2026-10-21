@@ -76,11 +76,11 @@ if ($DryRun) {
   exit 0
 }
 
-Register-ScheduledTask -TaskName 'MemecoinBot Stream Watchdog' `
+Register-ScheduledTask -TaskName 'MemecoinBot Stream Watchdog' -Force `
   -Action $watchdogAction -Trigger @($watchdogTrigger, $watchdogTimeTrigger) -Settings $watchdogSettings `
   -Description 'Starts the read-only Helius discovery stream loop at logon and keeps it alive.' |
   Out-Null
-Register-ScheduledTask -TaskName 'MemecoinBot Candle Harvest' `
+Register-ScheduledTask -TaskName 'MemecoinBot Candle Harvest' -Force `
   -Action $harvestAction -Trigger $harvestTrigger -Settings $harvestSettings `
   -Description 'Daily public-API candle harvest into the local backtest cache.' | Out-Null
 
