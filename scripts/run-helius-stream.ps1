@@ -25,6 +25,8 @@ param(
   [int]$KeepaliveSeconds = 240,
   [ValidateRange(1, 50)]
   [int]$MaxReconnectAttempts = 10,
+  [ValidateRange(0, 1)]
+  [int]$BackupConnections = 1,
   [ValidateRange(15, 7200)]
   [int]$StatusIntervalSeconds = 300,
   [string]$JournalPath = '',
@@ -70,6 +72,7 @@ try {
     '--max-consecutive-discards', $MaxConsecutiveDiscards,
     '--keepalive-seconds', $KeepaliveSeconds,
     '--max-reconnect-attempts', $MaxReconnectAttempts,
+    '--backup-connections', $BackupConnections,
     '--status-interval-seconds', $StatusIntervalSeconds
   )
   if ($MaxRuntimeMinutes -gt 0) { $arguments += @('--max-runtime-minutes', $MaxRuntimeMinutes) }

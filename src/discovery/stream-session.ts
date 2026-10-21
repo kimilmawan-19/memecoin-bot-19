@@ -51,6 +51,8 @@ export interface StreamSessionOptions {
   auditLagSlots?: number;
   autoReconnect?: boolean;
   maxReconnectAttempts?: number;
+  backupClient?: StreamClientPort | null;
+  backupReconnectDelayMs?: number;
   scope?: 'all' | 'graduated';
   budget?: CreditBudget;
   maxConsecutiveDiscards?: number;
@@ -94,6 +96,11 @@ export class DiscoveryStreamSession {
   private gapCredits = 0;
   private readonly maxReconnectAttempts: number;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private readonly backup: StreamClientPort | null;
+  private readonly backupReconnectDelayMs: number;
+  private backupConnected = false;
+  private backupReconnects = 0;
+  private backupTimer: ReturnType<typeof setTimeout> | null = null;
   private legacy: DiscoveryCheckpointV3['legacy'];
   private abandonedRanges: AbandonedRange[];
   private lastCommitAt = 0;
@@ -104,6 +111,12 @@ export class DiscoveryStreamSession {
 
   constructor(client: StreamClientPort, options: StreamSessionOptions) {
     this.client = client;
+    this.backup = options.backupClient ?? null;
+    this.backupReconnectDelayMs = options.backupReconnectDelayMs ?? 5_000;
+    if (!Number.isInteger(this.backupReconnectDelayMs) ||
+        this.backupReconnectDelayMs < 100 || this.backupReconnectDelayMs > 600_000) {
+      throw new Error('Invalid backup reconnect delay');
+    }
     this.options = options;
     this.index = new DiscoveryIndex(options.indexCapacity ?? 250_000);
     this.now = options.now ?? (() => new Date());
@@ -172,6 +185,7 @@ export class DiscoveryStreamSession {
     }
     await this.commit(true);
     this.paused = false;
+    await this.attachBackup();
     await this.drain();
   }
 
@@ -179,6 +193,10 @@ export class DiscoveryStreamSession {
     this.stopped = true;
     if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
     this.reconnectTimer = null;
+    if (this.backupTimer) clearTimeout(this.backupTimer);
+    this.backupTimer = null;
+    this.backupConnected = false;
+    this.backup?.close();
     this.client.close();
   }
 
@@ -237,7 +255,7 @@ export class DiscoveryStreamSession {
   async reconnect(): Promise<void> {
     if (this.stopped || this.reconnecting) return;
     this.reconnecting = true;
-    this.paused = true;
+    this.paused = !this.backupConnected;
     this.gapBudgetExceeded = false;
     let lastError: unknown = null;
     try {
@@ -345,6 +363,8 @@ export class DiscoveryStreamSession {
     gapScans: number;
     gapCredits: number;
     keepalivePending: boolean;
+    backupConnected: boolean;
+    backupReconnects: number;
   }> {
     return {
       committedSlot: this.committedSlot,
@@ -357,30 +377,36 @@ export class DiscoveryStreamSession {
       closeCounts: Object.fromEntries(this.closeCounts),
       gapScans: this.gapScans,
       gapCredits: this.gapCredits,
-      keepalivePending: this.client.keepalivePending?.() ?? false
+      keepalivePending: this.client.keepalivePending?.() ?? false,
+      backupConnected: this.backupConnected,
+      backupReconnects: this.backupReconnects
     };
   }
 
   private async subscribeAll(): Promise<void> {
+    await this.subscribeWith(this.client);
+  }
+
+  private async subscribeWith(client: StreamClientPort): Promise<void> {
     const pump = this.descriptions.get(PUMP_PROGRAM);
     const raydium = this.descriptions.get(RAYDIUM_CPMM_PROGRAM);
     if (!pump || !raydium) throw new Error('Program description missing');
     const migrations = PUMP_OPTIONAL_MIGRATIONS.filter((name) => pump.instructions.includes(name));
     if (this.options.scope !== 'graduated') {
-      await this.client.subscribe({
+      await client.subscribe({
         programs: [PUMP_PROGRAM],
         instructionNames: [...PUMP_REQUIRED, ...migrations],
         includeFailed: false,
         includeCpi: true
       }, PUMP_PROGRAM);
     }
-    await this.client.subscribe({
+    await client.subscribe({
       programs: [PUMP_PROGRAM],
       accounts: { include: [PUMPSWAP_PROGRAM] },
       includeFailed: false,
       includeCpi: true
     }, PUMP_PROGRAM);
-    await this.client.subscribe({
+    await client.subscribe({
       programs: [RAYDIUM_CPMM_PROGRAM],
       instructionNames: [...RAYDIUM_REQUIRED],
       includeFailed: false,
@@ -589,12 +615,64 @@ export class DiscoveryStreamSession {
     this.closeCounts.set(key, (this.closeCounts.get(key) ?? 0) + 1);
     if (this.stopped) return;
     this.connected = false;
-    this.paused = true;
-    if (this.options.autoReconnect === false) {
-      this.fail(new Error('Parsed Streams disconnected'));
-      return;
+    // With a live backup link the session must keep consuming verified hints:
+    // pausing here is what turns every server-side connection rotation into
+    // an expensive gap scan. Without a backup, behave exactly as before.
+    if (!this.backupConnected) {
+      this.paused = true;
+      if (this.options.autoReconnect === false) {
+        this.fail(new Error('Parsed Streams disconnected'));
+        return;
+      }
     }
     this.scheduleReconnect();
+  }
+
+  private async attachBackup(): Promise<void> {
+    const backup = this.backup;
+    if (!backup || this.stopped) return;
+    backup.onNotification((notification) => this.onNotification(notification));
+    backup.onClose(() => this.onBackupClose());
+    backup.onFault(() => this.onBackupClose());
+    try {
+      await backup.connect();
+      await this.subscribeWith(backup);
+      this.backupConnected = true;
+    } catch {
+      // The shadow link is best-effort: losing it only re-enables gap
+      // scanning; it must never take the session down with it.
+      this.backupConnected = false;
+      this.scheduleBackupReconnect();
+    }
+  }
+
+  private onBackupClose(): void {
+    if (this.stopped) return;
+    this.backupConnected = false;
+    this.scheduleBackupReconnect();
+  }
+
+  private scheduleBackupReconnect(): void {
+    if (this.stopped || this.backupTimer || this.backupConnected || !this.backup) return;
+    this.backupTimer = setTimeout(() => {
+      this.backupTimer = null;
+      this.reconnectBackup().catch(() => this.scheduleBackupReconnect());
+    }, this.backupReconnectDelayMs);
+  }
+
+  private async reconnectBackup(): Promise<void> {
+    const backup = this.backup;
+    if (!backup || this.stopped || this.backupConnected) return;
+    try {
+      backup.close();
+    } catch {
+      // Already gone; a fresh connect follows.
+    }
+    await backup.connect();
+    await this.subscribeWith(backup);
+    this.backupConnected = true;
+    this.backupReconnects++;
+    await this.drain();
   }
 
   private scheduleReconnect(): void {

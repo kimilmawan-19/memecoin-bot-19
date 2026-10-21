@@ -126,6 +126,7 @@ const SAFE_FAILURES = new Set([
   'Discovery stream discard limit reached; review required',
   'Invalid discovery discard limit',
   'Invalid discovery reconnect attempts',
+  'Invalid backup reconnect delay',
   'Invalid keepalive interval',
   'Invalid --keepalive-seconds value',
   'Invalid --max-reconnect-attempts value',
