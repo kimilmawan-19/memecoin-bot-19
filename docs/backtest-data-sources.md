@@ -23,9 +23,11 @@ bonding-curve Pump dari data on-chain — fase tersendiri, di luar cakupan dokum
 
 - Sumber: <https://apiguide.geckoterminal.com/> dan <https://api.geckoterminal.com/docs/>
 - OHLCV per **pool address** (kolom `pool` journal langsung cocok), timeframe `day|hour|minute`,
-  parameter agregasi (`aggregate=1|5|...` untuk menit) **[verifikasi empiris]**.
-- Public: ±30 request/menit, tanpa API key; paket pihak ketiga menyebut retensi OHLCV
-  sampai ±6 bulan **[verifikasi empiris per granularity]**.
+  parameter agregasi (`aggregate=1|5|15` untuk menit). **Terverifikasi empiris 21 Okt 2026**:
+  respons memakai field `attributes.ohlcv_list` dengan nilai numerik (bukan `ohlcv` string seperti
+  docs lama), `limit=1000` diterima, `before_timestamp` per-paging, pool tidak dikenal → HTTP 404.
+- Public: ±30 request/menit, tanpa API key; retensi OHLCV sampai ±6 bulan **[verifikasi empiris
+  per granularity — masih terbuka; harvester mengurangi ketergantungan pada retensi]**.
 - Endpoint pencarian pool per token (mint → pools) tersedia untuk kasus `pool` null.
 - Batas: pool yang likuiditasnya hilang bisa berhenti terindeks → **bias survivorship nyata**
   untuk mint mati. Mitigasi di bawah (harvester, bukan backfill).

@@ -146,14 +146,16 @@ export class GeckoTerminalClient {
   }
 }
 
-// GeckoTerminal rows are [unix_seconds, open, high, low, close, volume] with
-// values as strings. Tolerant on string-vs-number, strict on shape, and always
-// returns an ascending, deduplicated, validated series.
+// GeckoTerminal rows are [unix_seconds, open, high, low, close, volume]. The
+// live API returns them numeric under `ohlcv_list` (empirically verified
+// 2026-10-21); older docs describe string rows under `ohlcv`, so both keys
+// and both value types are accepted. Tolerant on shape, strict on content,
+// always returning an ascending, deduplicated, validated series.
 export function parseOhlcvPayload(payload: unknown): readonly Candle[] {
   const root = payload as Record<string, unknown> | null;
   const data = root?.data as Record<string, unknown> | undefined;
   const attributes = data?.attributes as Record<string, unknown> | undefined;
-  const rows = attributes?.ohlcv;
+  const rows = attributes?.ohlcv_list ?? attributes?.ohlcv;
   if (!Array.isArray(rows)) throw new Error('GeckoTerminal response malformed');
   const byTimestamp = new Map<number, Candle>();
   for (const row of rows) {

@@ -18,6 +18,7 @@ export type HarvestArgs = Readonly<{
   windowDays: number;
   maxPools: number;
   refreshHours: number;
+  minPoolAgeHours: number;
   missingRecheckHours: number;
   dryRun: boolean;
 }>;
@@ -29,10 +30,11 @@ export function parseHarvestArgs(argv: readonly string[]): HarvestArgs {
   let aggregate = 5;
   let requestsPerMinute = 25;
   let pageLimit = 1_000;
-  let maxPages = 12;
+  let maxPages = 14;
   let windowDays = 7;
   let maxPools = 0;
-  let refreshHours = 6;
+  let refreshHours = 24;
+  let minPoolAgeHours = 24;
   let missingRecheckHours = 24;
   let dryRun = false;
 
@@ -53,6 +55,7 @@ export function parseHarvestArgs(argv: readonly string[]): HarvestArgs {
     else if (argument === '--window-days') windowDays = Number(value(argument));
     else if (argument === '--max-pools') maxPools = Number(value(argument));
     else if (argument === '--refresh-hours') refreshHours = Number(value(argument));
+    else if (argument === '--min-pool-age-hours') minPoolAgeHours = Number(value(argument));
     else if (argument === '--missing-recheck-hours') missingRecheckHours = Number(value(argument));
     else if (argument === '--dry-run') dryRun = true;
     else throw new Error(`Unknown argument ${argument}`);
@@ -65,12 +68,13 @@ export function parseHarvestArgs(argv: readonly string[]): HarvestArgs {
       !Number.isInteger(windowDays) || windowDays < 1 || windowDays > 60 ||
       !Number.isInteger(maxPools) || maxPools < 0 || maxPools > 1_000_000 ||
       !Number.isInteger(refreshHours) || refreshHours < 1 || refreshHours > 72 ||
+      !Number.isInteger(minPoolAgeHours) || minPoolAgeHours < 0 || minPoolAgeHours > 168 ||
       !Number.isInteger(missingRecheckHours) || missingRecheckHours < 1 || missingRecheckHours > 168) {
     throw new Error('Invalid harvest arguments');
   }
   return {
     journalPath, candlesDir, timeframe, aggregate, requestsPerMinute, pageLimit,
-    maxPages, windowDays, maxPools, refreshHours, missingRecheckHours, dryRun
+    maxPages, windowDays, maxPools, refreshHours, minPoolAgeHours, missingRecheckHours, dryRun
   };
 }
 
@@ -121,7 +125,8 @@ export async function runHarvest(args: HarvestArgs): Promise<HarvestCounts> {
       pageLimit: args.pageLimit,
       maxPagesPerPool: args.maxPages,
       refreshIntervalMs: args.refreshHours * 3_600_000,
-      missingRecheckMs: args.missingRecheckHours * 3_600_000
+      missingRecheckMs: args.missingRecheckHours * 3_600_000,
+      minPoolAgeMs: args.minPoolAgeHours * 3_600_000
     }
   );
 }

@@ -33,6 +33,7 @@ export type HarvestOptions = Readonly<{
   maxPagesPerPool: number;
   refreshIntervalMs: number;
   missingRecheckMs: number;
+  minPoolAgeMs: number;
 }>;
 
 export type HarvestCounts = Readonly<{
@@ -84,25 +85,41 @@ export async function harvestWindows(
     const oldestT = existing.length > 0 ? existing[0].t : null;
     const newestT = existing.length > 0 ? existing[existing.length - 1].t : null;
     const windowClosed = nowMs >= window.untilMs;
+    const lastHarvestMs = meta === null ? Number.NaN : Date.parse(meta.lastHarvestAt);
 
+    // Two-pass policy keeps public-API volume sane at thousands of pools/day:
+    // a pool is only first fetched once it is at least minPoolAgeMs old (its
+    // history is indexed by then), refreshed at most every refreshIntervalMs
+    // while the window is open, and fetched a final time after the window
+    // closes. Fully covered closed windows and exhausted/missing pools are
+    // never requested again (within recheck windows).
     if (windowClosed && oldestT !== null && oldestT <= window.sinceMs &&
         newestT !== null && newestT >= window.untilMs - interval) {
       counts.skipped++;
       continue;
     }
-    if (meta !== null && meta.missing &&
-        nowMs - Date.parse(meta.lastHarvestAt) < options.missingRecheckMs) {
+    if (meta !== null && meta.exhausted) {
       counts.skipped++;
       continue;
     }
-    if (!windowClosed && meta !== null && !meta.missing &&
-        nowMs - Date.parse(meta.lastHarvestAt) < options.refreshIntervalMs) {
+    if (meta !== null && meta.missing && nowMs - lastHarvestMs < options.missingRecheckMs) {
       counts.skipped++;
       continue;
+    }
+    if (!windowClosed) {
+      if (meta === null && nowMs - window.sinceMs < options.minPoolAgeMs) {
+        counts.skipped++;
+        continue;
+      }
+      if (meta !== null && nowMs - lastHarvestMs < options.refreshIntervalMs) {
+        counts.skipped++;
+        continue;
+      }
     }
 
     const collected: Candle[] = [];
     let missing = false;
+    let exhausted = false;
     let pages = 0;
     try {
       let cursor: number | undefined;
@@ -119,12 +136,21 @@ export async function harvestWindows(
           break;
         }
         const page = result.candles;
-        if (page.length === 0) break;
+        const shortPage = page.length < options.pageLimit;
+        if (page.length === 0) {
+          exhausted = oldest === null || oldest > window.sinceMs;
+          break;
+        }
         collected.push(...page);
         const pageOldest = page[0].t;
         oldest = oldest === null ? pageOldest : Math.min(oldest, pageOldest);
         if (oldest <= window.sinceMs) break;
-        if (page.length < options.pageLimit) break;
+        if (shortPage) {
+          // Provider history starts later than the event (e.g. first indexed
+          // candle is after pool creation): the window can never be covered.
+          exhausted = true;
+          break;
+        }
         cursor = Math.floor(pageOldest / 1000);
       }
       const merged = collected.length > 0 ? await deps.store.merge(window.pool, collected) : existing;
@@ -137,6 +163,7 @@ export async function harvestWindows(
         oldestT: mergedOldest,
         newestT: mergedNewest,
         missing,
+        exhausted,
         lastHarvestAt: new Date(nowMs).toISOString()
       });
       if (missing) {
@@ -145,7 +172,7 @@ export async function harvestWindows(
       } else {
         counts.fetched++;
         await log({
-          mode: 'harvest-pool', pool: window.pool, pages,
+          mode: 'harvest-pool', pool: window.pool, pages, exhausted,
           candles: merged.length, oldestT: mergedOldest, newestT: mergedNewest
         });
       }

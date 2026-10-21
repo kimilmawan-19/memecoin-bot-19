@@ -85,6 +85,17 @@ test('parseOhlcvPayload rejects malformed payloads fail-closed', () => {
     /GeckoTerminal response malformed/);
 });
 
+test('parseOhlcvPayload accepts the live ohlcv_list key with numeric rows', () => {
+  const parsed = parseOhlcvPayload({
+    data: { type: 'ohlcv_request_response', attributes: { ohlcv_list: [
+      [1792548600, 2.01e-6, 2.01e-6, 2.0e-6, 2.0e-6, 0.037],
+      [1792548300, 2.0e-6, 2.02e-6, 1.99e-6, 2.01e-6, 0.02]
+    ] } }
+  });
+  assert.deepEqual(parsed.map((candle) => candle.t), [1792548300 * 1000, 1792548600 * 1000]);
+  assert.equal(parsed[1].o, 2.01e-6);
+});
+
 test('gecko client validates urls and rejects untrusted inputs', () => {
   const client = new GeckoTerminalClient({ fetcher: async () => {
     throw new Error('unused');
@@ -159,11 +170,12 @@ test('file candle store roundtrips candles and metadata', async () => {
 
     await store.writeMeta({
       pool: POOL, timeframe: 'minute', aggregate: 5,
-      oldestT: T0, newestT: T0 + 4 * STEP, missing: false,
+      oldestT: T0, newestT: T0 + 4 * STEP, missing: false, exhausted: false,
       lastHarvestAt: new Date(T0).toISOString()
     });
     const meta = await store.readMeta(POOL);
     assert.equal(meta?.newestT, T0 + 4 * STEP);
+    assert.equal(meta?.exhausted, false);
     assert.equal(await store.readMeta(POOL_B), null);
     assert.throws(() => new FileCandleStore('', { timeframe: 'minute', aggregate: 5 }),
       /Invalid candle directory/);
@@ -208,7 +220,7 @@ test('harvest walks pages back to the window start and records once', async () =
     const counts = await harvestWindows(
       { store, gecko, now: () => T0 + 21 * STEP, log: (entry) => { logs.push(entry); } },
       windows,
-      { pageLimit: 2, maxPagesPerPool: 50, refreshIntervalMs: 3_600_000, missingRecheckMs: 3_600_000 }
+      { pageLimit: 2, maxPagesPerPool: 50, refreshIntervalMs: 3_600_000, missingRecheckMs: 3_600_000, minPoolAgeMs: 0 }
     );
     assert.equal(counts.fetched, 1);
     assert.equal(counts.pages, 9); // pages [20,21], [18,19] ... [4,5]
@@ -222,7 +234,7 @@ test('harvest walks pages back to the window start and records once', async () =
     const second = await harvestWindows(
       { store, gecko, now: () => T0 + 21 * STEP + 60_000 },
       windows,
-      { pageLimit: 2, maxPagesPerPool: 50, refreshIntervalMs: 3_600_000, missingRecheckMs: 3_600_000 }
+      { pageLimit: 2, maxPagesPerPool: 50, refreshIntervalMs: 3_600_000, missingRecheckMs: 3_600_000, minPoolAgeMs: 0 }
     );
     assert.equal(second.skipped, 1);
     assert.equal(gecko.requests.length, 9);
@@ -234,14 +246,14 @@ test('harvest skips fully covered closed windows and respects missing recheck', 
     await store.merge(POOL, series(T0, 41));
     await store.writeMeta({
       pool: POOL, timeframe: 'minute', aggregate: 5,
-      oldestT: T0, newestT: T0 + 40 * STEP, missing: false,
+      oldestT: T0, newestT: T0 + 40 * STEP, missing: false, exhausted: false,
       lastHarvestAt: new Date(T0).toISOString()
     });
     const gecko = new FakeGecko(new Map());
     const counts = await harvestWindows(
       { store, gecko, now: () => T0 + 40 * STEP },
       [{ pool: POOL, sinceMs: T0 + 5 * STEP, untilMs: T0 + 35 * STEP }],
-      { pageLimit: 2, maxPagesPerPool: 5, refreshIntervalMs: 1, missingRecheckMs: 1 }
+      { pageLimit: 2, maxPagesPerPool: 5, refreshIntervalMs: 1, missingRecheckMs: 1, minPoolAgeMs: 0 }
     );
     assert.equal(counts.skipped, 1);
     assert.equal(gecko.requests.length, 0);
@@ -250,14 +262,14 @@ test('harvest skips fully covered closed windows and respects missing recheck', 
     const missingCounts = await harvestWindows(
       { store, gecko: missingGecko, now: () => T0 + 40 * STEP },
       [{ pool: POOL_B, sinceMs: T0, untilMs: T0 + 30 * STEP }],
-      { pageLimit: 2, maxPagesPerPool: 5, refreshIntervalMs: 1, missingRecheckMs: 24 * 3_600_000 }
+      { pageLimit: 2, maxPagesPerPool: 5, refreshIntervalMs: 1, missingRecheckMs: 24 * 3_600_000, minPoolAgeMs: 0 }
     );
     assert.equal(missingCounts.missing, 1);
     assert.equal((await store.readMeta(POOL_B))?.missing, true);
     const recheck = await harvestWindows(
       { store, gecko: missingGecko, now: () => T0 + 41 * STEP },
       [{ pool: POOL_B, sinceMs: T0, untilMs: T0 + 30 * STEP }],
-      { pageLimit: 2, maxPagesPerPool: 5, refreshIntervalMs: 1, missingRecheckMs: 24 * 3_600_000 }
+      { pageLimit: 2, maxPagesPerPool: 5, refreshIntervalMs: 1, missingRecheckMs: 24 * 3_600_000, minPoolAgeMs: 0 }
     );
     assert.equal(recheck.skipped, 1);
     assert.equal(missingGecko.requests.length, 1);
@@ -272,7 +284,7 @@ test('harvest failures never corrupt existing cache or meta', async () => {
     const counts = await harvestWindows(
       { store, gecko, now: () => T0, log: (entry) => { logs.push(entry); } },
       [{ pool: POOL, sinceMs: T0 - 40 * STEP, untilMs: T0 + 30 * STEP }],
-      { pageLimit: 2, maxPagesPerPool: 5, refreshIntervalMs: 0, missingRecheckMs: 0 }
+      { pageLimit: 2, maxPagesPerPool: 5, refreshIntervalMs: 0, missingRecheckMs: 0, minPoolAgeMs: 0 }
     );
     assert.equal(counts.failed, 1);
     assert.deepEqual(await store.load(POOL), series(T0, 6));
@@ -282,7 +294,7 @@ test('harvest failures never corrupt existing cache or meta', async () => {
     const freshCounts = await harvestWindows(
       { store, gecko: freshGecko, now: () => T0 },
       [{ pool: POOL_B, sinceMs: T0, untilMs: T0 + STEP }],
-      { pageLimit: 2, maxPagesPerPool: 5, refreshIntervalMs: 0, missingRecheckMs: 0 }
+      { pageLimit: 2, maxPagesPerPool: 5, refreshIntervalMs: 0, missingRecheckMs: 0, minPoolAgeMs: 0 }
     );
     assert.equal(freshCounts.failed, 1);
     assert.equal(await store.readMeta(POOL_B), null);
@@ -314,10 +326,51 @@ test('end-to-end offline: journal plus cached cache candle store yields replay r
   });
 });
 
+test('harvest defers pools younger than the minimum pool age', async () => {
+  await withStore(async (_dir, store) => {
+    const gecko = new FakeGecko(new Map([[POOL, series(T0, 10)]]));
+    const counts = await harvestWindows(
+      { store, gecko, now: () => T0 + 3_600_000 },
+      [{ pool: POOL, sinceMs: T0, untilMs: T0 + 7 * 86_400_000 }],
+      { pageLimit: 50, maxPagesPerPool: 5, refreshIntervalMs: 0, missingRecheckMs: 0, minPoolAgeMs: 24 * 3_600_000 }
+    );
+    assert.equal(counts.skipped, 1);
+    assert.equal(gecko.requests.length, 0);
+    assert.equal(await store.readMeta(POOL), null);
+  });
+});
+
+test('harvest marks never-coverable pools exhausted and skips them forever', async () => {
+  await withStore(async (_dir, store) => {
+    // Provider history starts 10 intervals after the event: the window head
+    // can never be covered, so after one short page the pool is exhausted.
+    const gecko = new FakeGecko(new Map([[POOL, series(T0 + 10 * STEP, 5)]]));
+    const counts = await harvestWindows(
+      { store, gecko, now: () => T0 + 2 * 86_400_000 },
+      [{ pool: POOL, sinceMs: T0, untilMs: T0 + 7 * 86_400_000 }],
+      { pageLimit: 2, maxPagesPerPool: 50, refreshIntervalMs: 24 * 3_600_000, missingRecheckMs: 0, minPoolAgeMs: 24 * 3_600_000 }
+    );
+    assert.equal(counts.fetched, 1);
+    const meta = await store.readMeta(POOL);
+    assert.equal(meta?.exhausted, true);
+    assert.equal(meta?.newestT, T0 + 14 * STEP);
+    assert.equal(gecko.requests.length, 3);
+    const again = await harvestWindows(
+      { store, gecko, now: () => T0 + 3 * 86_400_000 },
+      [{ pool: POOL, sinceMs: T0, untilMs: T0 + 7 * 86_400_000 }],
+      { pageLimit: 2, maxPagesPerPool: 50, refreshIntervalMs: 24 * 3_600_000, missingRecheckMs: 0, minPoolAgeMs: 24 * 3_600_000 }
+    );
+    assert.equal(again.skipped, 1);
+    assert.equal(gecko.requests.length, 3);
+  });
+});
+
 test('harvest and backtest CLI argument parsing stays strict', () => {
   const defaults = parseHarvestArgs([]);
   assert.equal(defaults.aggregate, 5);
   assert.equal(defaults.requestsPerMinute, 25);
+  assert.equal(defaults.refreshHours, 24);
+  assert.equal(defaults.minPoolAgeHours, 24);
   assert.equal(defaults.dryRun, false);
   assert.throws(() => parseHarvestArgs(['--aggregate', '7']), /Invalid harvest arguments/);
   assert.throws(() => parseHarvestArgs(['--requests-per-minute', '31']), /Invalid harvest arguments/);

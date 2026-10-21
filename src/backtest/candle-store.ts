@@ -12,6 +12,7 @@ export type PoolHarvestMeta = Readonly<{
   oldestT: number | null;
   newestT: number | null;
   missing: boolean;
+  exhausted: boolean;
   lastHarvestAt: string;
 }>;
 
@@ -101,11 +102,12 @@ export class FileCandleStore {
           raw.aggregate !== this.resolution.aggregate ||
           typeof raw.lastHarvestAt !== 'string' ||
           typeof raw.missing !== 'boolean' ||
+          !(raw.exhausted === undefined || raw.exhausted === true || raw.exhausted === false) ||
           !((raw.oldestT === null && raw.newestT === null) ||
             (typeof raw.oldestT === 'number' && typeof raw.newestT === 'number'))) {
         throw new Error('Invalid harvest meta');
       }
-      return raw as unknown as PoolHarvestMeta;
+      return { ...(raw as unknown as PoolHarvestMeta), exhausted: raw.exhausted === true };
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
       throw error;
