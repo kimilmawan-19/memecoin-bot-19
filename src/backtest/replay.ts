@@ -23,6 +23,8 @@ export type CandidateResult = Readonly<{
   mint: string;
   pool: string;
   exitReason: ExitReason;
+  entryTimeMs: number | null;
+  exitTimeMs: number | null;
   entryPrice: number | null;
   exitPrice: number | null;
   returnPct: number | null;
@@ -121,6 +123,8 @@ function closed(
   const net = gross - 2 * config.feeBps / 10_000;
   return baseResult(candidate, {
     exitReason,
+    entryTimeMs,
+    exitTimeMs,
     entryPrice,
     exitPrice,
     returnPct: net * 100,
@@ -137,6 +141,8 @@ function baseResult(
     mint: candidate.mint,
     pool: candidate.pool,
     exitReason: 'NO_DATA',
+    entryTimeMs: null,
+    exitTimeMs: null,
     entryPrice: null,
     exitPrice: null,
     returnPct: null,

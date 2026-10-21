@@ -5,6 +5,9 @@ import { pathToFileURL } from 'node:url';
 import { candidatesFromJournal } from './backtest/candles.ts';
 import { FileCandleStore } from './backtest/candle-store.ts';
 import { runBacktest, type BacktestConfig } from './backtest/replay.ts';
+import {
+  analyzeTrades, buildEquityCurve, runPolicyGrid
+} from './backtest/analytics.ts';
 import { TIMEFRAME_AGGREGATES, type Timeframe } from './backtest/gecko.ts';
 
 export type BacktestArgs = Readonly<{
@@ -15,6 +18,8 @@ export type BacktestArgs = Readonly<{
   config: BacktestConfig;
   maxCandidates: number;
   resultsPath: string;
+  grid: boolean;
+  equityPath: string;
 }>;
 
 function parseInteger(value: string | undefined, name: string): number {
@@ -37,6 +42,8 @@ export function parseBacktestArgs(argv: readonly string[]): BacktestArgs {
   let positionUsd = 100;
   let maxCandidates = 0;
   let resultsPath = '';
+  let grid = false;
+  let equityPath = '';
 
   for (let index = 0; index < argv.length; index++) {
     const argument = argv[index];
@@ -59,6 +66,8 @@ export function parseBacktestArgs(argv: readonly string[]): BacktestArgs {
     else if (argument === '--position-usd') positionUsd = parseInteger(value(argument), argument);
     else if (argument === '--max-candidates') maxCandidates = parseInteger(value(argument), argument);
     else if (argument === '--results-path') resultsPath = value(argument);
+    else if (argument === '--grid') grid = true;
+    else if (argument === '--equity-path') equityPath = value(argument);
     else throw new Error(`Unknown argument ${argument}`);
   }
 
@@ -78,7 +87,8 @@ export function parseBacktestArgs(argv: readonly string[]): BacktestArgs {
   if (!Number.isInteger(maxCandidates) || maxCandidates < 0 || maxCandidates > 1_000_000) {
     throw new Error('Invalid backtest arguments');
   }
-  return { journalPath, candlesDir, timeframe, aggregate, config, maxCandidates, resultsPath };
+  return { journalPath, candlesDir, timeframe, aggregate, config, maxCandidates,
+    resultsPath, grid, equityPath };
 }
 
 function safety(): Readonly<{ readOnly: true; signingEnabled: false; transactionsSubmitted: 0 }> {
@@ -118,6 +128,20 @@ export async function main(argv: readonly string[]): Promise<number> {
     timeframe: args.timeframe,
     aggregate: args.aggregate
   });
+  if (args.grid) {
+    let rows;
+    try {
+      rows = await runPolicyGrid(candidates, store.provider(), args.config);
+    } catch {
+      emit({ mode: 'backtest-error', reason: 'invalid backtest config' });
+      return 1;
+    }
+    for (const row of rows) {
+      emit({ mode: 'backtest-grid-row', ...row, safety: safety() });
+    }
+    emit({ mode: 'backtest-grid-done', policies: rows.length, safety: safety() });
+    return 0;
+  }
   let outcome;
   try {
     outcome = await runBacktest(candidates, store.provider(), args.config);
@@ -125,6 +149,8 @@ export async function main(argv: readonly string[]): Promise<number> {
     emit({ mode: 'backtest-error', reason: 'invalid backtest config' });
     return 1;
   }
+  const analytics = analyzeTrades(outcome.results);
+  const equity = buildEquityCurve(outcome.results);
   emit({
     mode: 'backtest-summary',
     candidates: candidates.length,
@@ -135,16 +161,31 @@ export async function main(argv: readonly string[]): Promise<number> {
     medianReturnPct: outcome.summary.medianReturnPct,
     totalPnlUsd: outcome.summary.totalPnlUsd,
     exitReasons: outcome.summary.exitReasons,
+    analytics,
+    maxDrawdownUsd: equity.maxDrawdownUsd,
+    finalEquityUsd: equity.finalEquityUsd,
     config: args.config,
     resolution: { timeframe: args.timeframe, aggregate: args.aggregate },
     safety: safety()
   });
-  if (args.resultsPath) {
-    await writeFile(args.resultsPath, `${JSON.stringify({
-      generatedAt: new Date().toISOString(),
-      config: args.config,
-      results: outcome.results
-    })}\n`, 'utf8');
+  try {
+    if (args.resultsPath) {
+      await writeFile(args.resultsPath, `${JSON.stringify({
+        generatedAt: new Date().toISOString(),
+        config: args.config,
+        results: outcome.results
+      })}\n`, 'utf8');
+    }
+    if (args.equityPath) {
+      await writeFile(args.equityPath, `${JSON.stringify({
+        generatedAt: new Date().toISOString(),
+        config: args.config,
+        ...equity
+      })}\n`, 'utf8');
+    }
+  } catch {
+    emit({ mode: 'backtest-error', reason: 'output write failed' });
+    return 1;
   }
   return 0;
 }
