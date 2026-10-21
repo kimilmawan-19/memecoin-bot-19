@@ -38,17 +38,24 @@ $resolvedStatePath = if ($StatePath) {
   Join-Path $repoRoot 'data\helius-discovery-cursors-stream.json'
 }
 
-# An offline machine costs one cheap probe per iteration; only act when the
-# pipeline is actually down.
+# Only act when the pipeline is actually down. Detection must not match
+# harness/editor/grep processes that merely carry our words in their command
+# text: require the real invocation shapes and exclude probe-like command
+# lines (anything quoting Get-CimInstance/Where-Object is an inspection, not
+# the pipeline). The matched PID is logged as evidence.
 $decision = $null
 $loopProcess = Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" |
-  Where-Object { $_.CommandLine -match '-File\s+\S*run-helius-stream-loop\.ps1' }
+  Where-Object { $_.CommandLine -match '-File\s+\S*run-helius-stream-loop\.ps1' -and
+                 $_.CommandLine -notmatch 'Get-CimInstance|Where-Object' }
 $nodeProcess = Get-CimInstance Win32_Process -Filter "Name='node.exe'" |
-  Where-Object { $_.CommandLine -match 'helius-stream' }
+  Where-Object { $_.CommandLine -match 'src[/\\]helius-stream\.ts' -and
+                 $_.CommandLine -notmatch 'Get-CimInstance|Where-Object' }
 if ($loopProcess) {
-  $decision = 'skip: loop already running'
+  $pids = ($loopProcess | ForEach-Object { $_.ProcessId }) -join ','
+  $decision = "skip: loop already running (pid $pids)"
 } elseif ($nodeProcess) {
-  $decision = 'skip: stream running without loop (manual run?)'
+  $pids = ($nodeProcess | ForEach-Object { $_.ProcessId }) -join ','
+  $decision = "skip: stream running without loop (pid $pids)"
 } else {
   $marker = Get-StreamLoopStopMarker $markerPath
   if ($null -ne $marker -and
@@ -63,6 +70,14 @@ if (-not $decision) {
   if ($DryRun) {
     $decision = 'would-start: loop'
   } else {
+    # Child scripts resolve `node` from PATH; if the account running the task
+    # has no node on PATH, fall back to the Codex runtime's node (glob, since
+    # its directory carries a changing hash).
+    if (-not (Get-Command node -ErrorAction SilentlyContinue)) {
+      $fallback = Get-ChildItem "$env:LOCALAPPDATA\OpenAI\Codex\runtimes\cua_node\*\bin\node.exe" `
+        -ErrorAction SilentlyContinue | Select-Object -First 1
+      if ($fallback) { $env:Path = (Split-Path -Parent $fallback.FullName) + ';' + $env:Path }
+    }
     $powershell = Join-Path $env:Windir 'System32\WindowsPowerShell\v1.0\powershell.exe'
     $loopArguments = @(
       '-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden',

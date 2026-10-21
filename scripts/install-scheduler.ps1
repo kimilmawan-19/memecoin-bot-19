@@ -48,10 +48,14 @@ $watchdogTrigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
 $watchdogTrigger.Delay = 'PT2M'
 $watchdogTrigger.Repetition = (New-ScheduledTaskTrigger -Once -At '00:01' `
   -RepetitionInterval (New-TimeSpan -Minutes $WatchdogIntervalMinutes)).Repetition
+# Empty Duration means "no repetition" in practice on Windows 5.1's Task
+# Scheduler; P9999D is the accepted "indefinite" sentinel.
+$watchdogTrigger.Repetition.Duration = 'P9999D'
 # Second trigger: repeat from install time too, so a machine that stays
 # logged on without a fresh logon still re-checks every interval.
 $watchdogTimeTrigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(2) `
   -RepetitionInterval (New-TimeSpan -Minutes $WatchdogIntervalMinutes)
+$watchdogTimeTrigger.Repetition.Duration = 'P9999D'
 $watchdogSettings = New-ScheduledTaskSettingsSet -Hidden -AllowStartIfOnBatteries `
   -DontStopIfGoingOnBatteries -StartWhenAvailable -MultipleInstances IgnoreNew `
   -ExecutionTimeLimit (New-TimeSpan -Minutes 10)
