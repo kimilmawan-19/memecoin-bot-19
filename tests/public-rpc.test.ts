@@ -177,7 +177,7 @@ test('public reconcile walks the window, filters failures and out-of-range slots
   const fetch = rpc.calls.find((call) => call.method === 'getTransaction');
   assert.ok(fetch);
   assert.deepEqual(fetch.params[1],
-    { commitment: 'finalized', maxSupportedTransactionVersion: 0, encoding: 'jsonParsed' });
+    { commitment: 'finalized', maxSupportedTransactionVersion: 'all', encoding: 'jsonParsed' });
 });
 
 test('public reconcile pages with a strict cursor and keeps chronological order', async () => {
