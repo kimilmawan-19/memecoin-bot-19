@@ -74,7 +74,9 @@ if (-not $decision) {
       '-StatePath', $resolvedStatePath,
       '-LoopLogDirectory', $LoopLogDirectory
     )
-    Start-Process -FilePath $powershell -ArgumentList $loopArguments -WindowStyle Hidden | Out-Null
+    Start-Process -FilePath $powershell -ArgumentList $loopArguments -WindowStyle Hidden `
+      -RedirectStandardOutput (Join-Path $LoopLogDirectory 'loop-console.log') `
+      -RedirectStandardError (Join-Path $LoopLogDirectory 'loop-console.err.log') | Out-Null
     $decision = 'started: loop'
   }
 }

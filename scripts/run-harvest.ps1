@@ -28,6 +28,10 @@ if (-not $CandlesDir) { $CandlesDir = Join-Path $repoRoot 'data\candles' }
 
 Push-Location $repoRoot
 try {
+  $logDirectory = Join-Path $repoRoot 'data'
+  if (-not (Test-Path $logDirectory)) { New-Item -ItemType Directory -Path $logDirectory -Force | Out-Null }
+  $logPath = Join-Path $logDirectory 'harvest.log'
+  Add-Content -Path $logPath -Value ('--- {0} harvest start (journal: {1}) ---' -f (Get-Date).ToString('s'), $JournalPath) -Encoding UTF8
   $arguments = @(
     'src/harvest-candles.ts',
     '--journal-path', $JournalPath,
@@ -35,8 +39,9 @@ try {
     '--requests-per-minute', $RequestsPerMinute
   )
   if ($DryRun) { $arguments += '--dry-run' }
-  & node @arguments
+  & node @arguments 2>&1 | Tee-Object -FilePath $logPath -Append
   $exitCode = $LASTEXITCODE
+  Add-Content -Path $logPath -Value ('--- done exit={0} ---' -f $exitCode) -Encoding UTF8
 } finally {
   Pop-Location
 }
