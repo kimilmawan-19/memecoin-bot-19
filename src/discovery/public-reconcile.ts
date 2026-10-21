@@ -119,10 +119,9 @@ export async function publicReconcileSlotRange(
         throw new Error('Public reconcile exceeded budget; review required');
       }
       const raw = await rpc.call('getTransaction', [entry.signature, {
-        // D1 measured 2026-10-21: real pump traffic includes version-1 (ALT)
-        // transactions; maxSupportedTransactionVersion 0 makes mainnet-beta
-        // answer -32015 for them. 'all' accepts every version, parser stays gate.
-        commitment: 'finalized', maxSupportedTransactionVersion: 'all', encoding: 'jsonParsed'
+        // -32015 (D1, 2026-10-21): real pump traffic includes versioned
+        // transactions; version ceiling 1 matches the Helius production client.
+        commitment: 'finalized', maxSupportedTransactionVersion: 1, encoding: 'jsonParsed'
       }]);
       transactionsRead++;
       if (raw === null) {
