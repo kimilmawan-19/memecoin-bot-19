@@ -48,6 +48,10 @@ $watchdogTrigger = New-ScheduledTaskTrigger -AtLogOn
 $watchdogTrigger.Delay = 'PT2M'
 $watchdogTrigger.Repetition = (New-ScheduledTaskTrigger -Once -At '00:01' `
   -RepetitionInterval (New-TimeSpan -Minutes $WatchdogIntervalMinutes)).Repetition
+# Second trigger: repeat from install time too, so a machine that stays
+# logged on without a fresh logon still re-checks every interval.
+$watchdogTimeTrigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(2) `
+  -RepetitionInterval (New-TimeSpan -Minutes $WatchdogIntervalMinutes)
 $watchdogSettings = New-ScheduledTaskSettingsSet -Hidden -AllowStartIfOnBatteries `
   -DontStopIfGoingOnBatteries -StartWhenAvailable -MultipleInstances IgnoreNew `
   -ExecutionTimeLimit (New-TimeSpan -Minutes 10)
@@ -73,7 +77,7 @@ if ($DryRun) {
 }
 
 Register-ScheduledTask -TaskName 'MemecoinBot Stream Watchdog' `
-  -Action $watchdogAction -Trigger $watchdogTrigger -Settings $watchdogSettings `
+  -Action $watchdogAction -Trigger @($watchdogTrigger, $watchdogTimeTrigger) -Settings $watchdogSettings `
   -Description 'Starts the read-only Helius discovery stream loop at logon and keeps it alive.' |
   Out-Null
 Register-ScheduledTask -TaskName 'MemecoinBot Candle Harvest' `
