@@ -44,7 +44,7 @@ $harvestScript = Join-Path $RepoRoot 'scripts\run-harvest.ps1'
 $watchdogAction = New-ScheduledTaskAction -Execute $powershell -Argument (
   '-NoProfile -ExecutionPolicy Bypass -File "{0}" -StatePath "{1}"' -f $watchdogScript, $StreamStatePath
 )
-$watchdogTrigger = New-ScheduledTaskTrigger -AtLogOn
+$watchdogTrigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
 $watchdogTrigger.Delay = 'PT2M'
 $watchdogTrigger.Repetition = (New-ScheduledTaskTrigger -Once -At '00:01' `
   -RepetitionInterval (New-TimeSpan -Minutes $WatchdogIntervalMinutes)).Repetition
