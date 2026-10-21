@@ -70,13 +70,18 @@ if (-not $decision) {
   if ($DryRun) {
     $decision = 'would-start: loop'
   } else {
-    # Child scripts resolve `node` from PATH; if the account running the task
-    # has no node on PATH, fall back to the Codex runtime's node (glob, since
-    # its directory carries a changing hash).
+    # Child scripts resolve `node` from PATH. If the task environment has no
+    # node, prefer the user-scoped install, then the harness runtime (glob,
+    # since its directory carries a changing hash).
     if (-not (Get-Command node -ErrorAction SilentlyContinue)) {
-      $fallback = Get-ChildItem "$env:LOCALAPPDATA\OpenAI\Codex\runtimes\cua_node\*\bin\node.exe" `
-        -ErrorAction SilentlyContinue | Select-Object -First 1
-      if ($fallback) { $env:Path = (Split-Path -Parent $fallback.FullName) + ';' + $env:Path }
+      $candidates = @(
+        (Join-Path $env:LOCALAPPDATA 'Programs\nodejs\node.exe'),
+        "$env:LOCALAPPDATA\OpenAI\Codex\runtimes\cua_node\*\bin\node.exe"
+      )
+      foreach ($pattern in $candidates) {
+        $fallback = Get-ChildItem $pattern -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($fallback) { $env:Path = (Split-Path -Parent $fallback.FullName) + ';' + $env:Path; break }
+      }
     }
     $powershell = Join-Path $env:Windir 'System32\WindowsPowerShell\v1.0\powershell.exe'
     $loopArguments = @(
