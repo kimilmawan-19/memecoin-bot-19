@@ -225,7 +225,8 @@ test('stream session audit compares recent stream evidence with a finalized full
   finalized = item.slot + 1;
   const result = await session.auditRecent();
   assert.deepEqual(result, {
-    fromSlot: Math.max(0, item.slot + 1 - 4),
+    // Window clamps to the session floor: only slot+1 is covered by hints.
+    fromSlot: item.slot + 1,
     toSlot: item.slot + 1,
     events: 1,
     observed: 1
@@ -239,12 +240,15 @@ test('stream session audit fails closed when the full scan sees an event the str
   const expected = parseDiscoveryTransaction(
     rawTransaction(item.slot + 1, fixtureInstructions()), item.signature);
   const session = new DiscoveryStreamSession(client, {
-    checkpoint: checkpoint(item.slot + 1),
+    checkpoint: checkpoint(item.slot),
     verify: async () => rawTransaction(item.slot + 1, fixtureInstructions()),
-    finalizedSlot: async () => item.slot + 1,
-    reconcile: async () => ({ events: [], pages: 0, transactionsRead: 0, estimatedCredits: 0 }),
+    finalizedSlot: async () => item.slot + 3,
+    // The startup gap scan comes back empty: the missed event was inside the
+    // territory this session covered, so the audit window is allowed and the
+    // full-scan finding must fail closed.
+    reconcile: async () => ({ events: [], pages: 1, transactionsRead: 3, estimatedCredits: 10 }),
     auditReconcile: async () => ({
-      events: expected, pages: 1, transactionsRead: 1, estimatedCredits: 10
+      events: expected, pages: 1, transactionsRead: 3, estimatedCredits: 10
     }),
     writeCheckpoint: async () => {},
     onBatch: () => {},
@@ -257,6 +261,81 @@ test('stream session audit fails closed when the full scan sees an event the str
   });
   await session.start();
   await assert.rejects(session.auditRecent(), /audit mismatch/);
+  await session.stop();
+});
+
+test('stream session audit never scans territory below the session floor', async () => {
+  const client = new FakeClient();
+  let scanCalls = 0;
+  const session = new DiscoveryStreamSession(client, {
+    checkpoint: checkpoint(item.slot + 1),
+    verify: async () => null,
+    finalizedSlot: async () => item.slot + 1,
+    reconcile: async () => ({ events: [], pages: 0, transactionsRead: 0, estimatedCredits: 0 }),
+    auditReconcile: async () => {
+      scanCalls++;
+      return { events: [], pages: 1, transactionsRead: 1, estimatedCredits: 10 };
+    },
+    writeCheckpoint: async () => {},
+    onBatch: () => {},
+    onError: () => {},
+    now: () => new Date('2026-10-19T00:00:00.000Z'),
+    sleep: async () => {},
+    scope: 'graduated',
+    auditSlots: 5,
+    auditLagSlots: 0,
+    autoReconnect: false
+  });
+  await session.start();
+  // Fresh resume: committed == head == floor, no hints processed yet. The
+  // evidence below the watermark belongs to the previous session, so the
+  // audit must decline instead of comparing against an empty observed set.
+  assert.equal(await session.auditRecent(), null);
+  assert.equal(scanCalls, 0);
+  await session.stop();
+});
+
+test('audit still runs while the watermark trails the head by hundreds of slots', async () => {
+  const client = new FakeClient();
+  let finalized = item.slot;
+  const live = parseDiscoveryTransaction(
+    rawTransaction(item.slot + 10, fixtureInstructions()), item.signature);
+  const session = new DiscoveryStreamSession(client, {
+    checkpoint: checkpoint(item.slot),
+    verify: async () => rawTransaction(item.slot + 10, fixtureInstructions()),
+    finalizedSlot: async () => finalized,
+    reconcile: async () => ({ events: [], pages: 0, transactionsRead: 0, estimatedCredits: 0 }),
+    auditReconcile: async () => ({ events: live, pages: 1, transactionsRead: 10, estimatedCredits: 10 }),
+    writeCheckpoint: async () => {},
+    onBatch: () => {},
+    onError: () => {},
+    now: () => new Date('2026-10-19T00:00:00.000Z'),
+    sleep: async () => {},
+    auditSlots: 5,
+    auditLagSlots: 0,
+    autoReconnect: false
+  });
+  await session.start();
+  client.emit({
+    subscription: 1,
+    contextSlot: item.slot + 11,
+    signature: item.signature,
+    slot: item.slot + 10,
+    instructions: [{ programId: PUMP_PROGRAM, instructionName: 'create_v2' }]
+  });
+  await new Promise((resolve) => setImmediate(resolve));
+  await new Promise((resolve) => setImmediate(resolve));
+  // The chain raced 2000 slots ahead while only one in-scope hint arrived —
+  // exactly the graduated production pattern that starved the head-anchored
+  // guard. The watermark-anchored audit must still run.
+  finalized = item.slot + 2000;
+  const result = await session.auditRecent();
+  assert.deepEqual(result, {
+    fromSlot: item.slot + 6,
+    toSlot: item.slot + 10,
+    events: 1,
+    observed: 1
+  });
   await session.stop();
 });
 
@@ -402,8 +481,17 @@ test('graduated audit ignores TOKEN_CREATED events from the scan window', async 
   const errors: Error[] = [];
   const created = parseDiscoveryTransaction(
     rawTransaction(item.slot + 1, fixtureInstructions()), item.signature);
+  // A checkpoint already on migrate-only coverage keeps start() on the
+  // reconcile path (no scope-change skip), so slot+1 is covered by the
+  // startup scan and the audit window is allowed to include it.
+  const cp: DiscoveryCheckpointV3 = {
+    ...checkpoint(item.slot),
+    programs: {
+      [PUMP_PROGRAM]: { schemaHash: 'a'.repeat(64), requiredInstructions: ['migrate', 'migrate_v2'] }
+    }
+  };
   const session = new DiscoveryStreamSession(client, {
-    checkpoint: checkpoint(item.slot),
+    checkpoint: cp,
     verify: async () => null,
     finalizedSlot: async () => item.slot + 1,
     reconcile: async () => ({ events: [], pages: 0, transactionsRead: 0, estimatedCredits: 0 }),

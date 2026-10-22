@@ -81,6 +81,7 @@ export class DiscoveryStreamSession {
   private readonly auditSlots: number;
   private readonly auditLagSlots: number;
   private committedSlot: number;
+  private auditFloorSlot: number;
   private observedSlot: number;
   private lastWrittenSlot: number;
   private connected = false;
@@ -137,6 +138,7 @@ export class DiscoveryStreamSession {
       throw new Error('Invalid discovery reconnect attempts');
     }
     this.committedSlot = options.checkpoint?.committedSlot ?? 0;
+    this.auditFloorSlot = this.committedSlot;
     this.lastWrittenSlot = this.committedSlot;
     this.observedSlot = this.committedSlot;
     this.legacy = options.checkpoint?.legacy ?? null;
@@ -164,6 +166,9 @@ export class DiscoveryStreamSession {
       this.committedSlot = head;
       this.observedSlot = head;
       this.dropHintsThrough(head);
+      // Nothing below this jump was observed by this session; the audit must
+      // not compare territory the previous session (or nobody) covered.
+      this.auditFloorSlot = head;
       await this.commit(true);
     } else {
       if (head < this.committedSlot) throw new Error('Invalid finalized slot');
@@ -179,6 +184,7 @@ export class DiscoveryStreamSession {
         this.committedSlot = head;
         this.observedSlot = Math.max(this.observedSlot, head);
         this.dropHintsThrough(head);
+        this.auditFloorSlot = head;
       } else {
         await this.reconcileGap(this.committedSlot + 1, head);
       }
@@ -218,9 +224,17 @@ export class DiscoveryStreamSession {
   async auditRecent(): Promise<StreamAuditResult | null> {
     if (this.stopped || this.paused || !this.connected) return null;
     const head = await this.finalizedSlot();
-    const toSlot = head - this.auditLagSlots;
-    if (toSlot < 0 || this.committedSlot < toSlot) return null;
-    const fromSlot = Math.max(0, toSlot - this.auditSlots + 1);
+    if (head < this.committedSlot) return null;
+    // Anchor the window to the session watermark, never to the head: in the
+    // graduated scope hints only arrive for in-scope events, so committedSlot
+    // legitimately trails the head by hundreds of slots, and a head-anchored
+    // guard starved the audit forever. The window keeps auditLagSlots of
+    // finalization margin behind the watermark and stops at auditFloorSlot,
+    // the watermark this session began covering, so only territory observed
+    // through live hints or full gap scans is ever compared.
+    const toSlot = Math.min(head, this.committedSlot) - this.auditLagSlots;
+    const fromSlot = Math.max(this.auditFloorSlot + 1, toSlot - this.auditSlots + 1);
+    if (toSlot <= 0 || fromSlot > toSlot) return null;
     const result = await (this.options.auditReconcile ?? this.options.reconcile)(fromSlot, toSlot);
     await this.chargeCredits(result.estimatedCredits);
     const expected = new Set(result.events
