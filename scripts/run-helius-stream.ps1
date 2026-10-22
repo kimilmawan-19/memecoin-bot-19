@@ -6,7 +6,7 @@ param(
   [ValidateRange(1, 1000)]
   [int]$PageLimit = 500,
   [ValidateRange(1, 10080)]
-  [int]$AuditIntervalMinutes = 1440,
+  [int]$AuditIntervalMinutes = 180,
   [ValidateRange(1, 10000)]
   [int]$AuditSlots = 100,
   [ValidateRange(0, 10000)]
@@ -26,7 +26,7 @@ param(
   [ValidateRange(1, 50)]
   [int]$MaxReconnectAttempts = 10,
   [ValidateRange(0, 1)]
-  [int]$BackupConnections = 1,
+  [int]$BackupConnections = 0,
   [ValidateRange(15, 7200)]
   [int]$StatusIntervalSeconds = 300,
   [string]$JournalPath = '',
