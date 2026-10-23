@@ -76,3 +76,35 @@ credits sama sekali).
 3. `scripts/harvest-candles.ts` (GeckoTerminal public, dengan throttle) +
    `scripts/backtest.ts` (offline murni, provider ter-inject untuk tes).
 4. Semua tes offline dengan data sintetis; tidak ada request jaringan di `node --test`.
+
+## Harness model-eval & QA (23 Okt)
+
+5. `src/backtest/cohorts.ts`: label kohort (entry konvensi replay: close bar pertama setelah
+   occurred+60s; return h24/h48/d7 HANYA bila horizon benar-benar terobservasi — tanpa
+   interpolasi ekor; maxDD/MFE/MAE window 7d; death = 72 bar v=0 berturut setelah grace 2 jam)
+   dan fitur (first-hour volume, decay ratio, first6h return, jam UTC, kolom otoritas).
+6. `src/backtest/evaluate.ts`: `evaluateCohorts` 8 baseline rule (predicate murni atas row)
+   dengan metrik resolved-only (win rate, gross/net expectancy, median, PF, death rate,
+   median MFE/MAE) plus breakdown per hari kohort (konsistensi walk-forward deskriptif).
+7. `src/backtest/qa.ts` + CLI `src/model-eval.ts` / `src/qa-report.ts`: histogram jam UTC
+   (bias jam bangun), kontinuitas candle, rekonsiliasi jurnal↔cache (fetched/exhausted/
+   missing/young/absent), probe opsional GT publik ber-cap untuk diagnosis pool absen.
+
+**Caveat interpretasi yang WAJIB dibaca sebelum memakai angka ini** (semuanya terbukti di
+run pertama 23 Okt pada 384 pool):
+
+- **Aturan `first6h-green`/`decay-and-green` mengandung look-ahead**: filternya memakai 6 jam
+  data sementara label return diukur dari entri menit-1. Angka +83%/PF 4.3 = statistik deskriptif
+  kohort ("pool yang hijau 6 jam pertama cenderung pump lagi"), BUKAN expectancy tradeable.
+  Versi tradeable butuh label ber-entry-delay (kandidat iterasi berikutnya).
+- **Eksplosi persentase pada deret tipis**: harga sub-sen di bar pertama membuat mean % tak
+  bermakna (MFE mean pernah 3 juta %); gunakan median/PF, jangan mean mentah.
+- **`deathRate48h` ≈ 0 karena GT tidak memancarkan bar v=0** — kematian pool tampil sebagai
+  *lubang* pada deret, bukan bar nol. Kriteria death harus diganti ke coverage-window (lubang
+  ≥ N jam) sebelum angka death dipercaya.
+- **Coverage 6% median = kombinasi realitas dan artefak**: pump lama yang setengah mati hanya
+  punya bar saat ada trade (realita), tapi survivorship juga berperan — hanya pool yang masih
+  ter-index GT yang ter-harvest; yang mati hari-1 mungkin tak pernah kembali (bias optimis
+  pada ekor metrik).
+- `enter-all` h24 (n=206, expectancy -37%, median -73%) adalah baseline honest pertama; semua
+  aturan lain harus dinilai vs baseline ini dengan n dan resolved yang dilaporkan.

@@ -15,6 +15,10 @@ export type BacktestCandidate = Readonly<{
   sourceId: string;
   kind: string;
   occurredAtMs: number;
+  // Optional zero-credit authority facts carried from journal v1 lines that
+  // include them (added 23 Okt); absence means unknown, not safe.
+  mintAuthorityRevoked?: boolean;
+  freezeAuthorityRevoked?: boolean;
 }>;
 
 // Only events with a concrete DEX pool can be replayed against candle history;
@@ -55,7 +59,9 @@ export function candidatesFromJournal(lines: readonly string[]): BacktestCandida
       pool: value.pool,
       sourceId: value.sourceId,
       kind: value.kind,
-      occurredAtMs
+      occurredAtMs,
+      ...(typeof value.mintAuthorityRevoked === 'boolean' ? { mintAuthorityRevoked: value.mintAuthorityRevoked } : {}),
+      ...(typeof value.freezeAuthorityRevoked === 'boolean' ? { freezeAuthorityRevoked: value.freezeAuthorityRevoked } : {})
     });
   }
   return candidates.sort((a, b) => a.occurredAtMs - b.occurredAtMs ||
