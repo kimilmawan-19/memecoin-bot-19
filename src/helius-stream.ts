@@ -139,16 +139,27 @@ async function main(): Promise<void> {
       onBatch: async (batch, context) => {
         const now = new Date();
         const journalLogged = await journal.append(batch.events, now.toISOString());
-        const candidates = batch.candidates.map((candidate) => ({
-          mint: candidate.mint,
-          observedAt: now.toISOString(),
-          source: 'solana' as const,
-          risk: {
-            mintAuthorityRevoked: null,
-            freezeAuthorityRevoked: null,
-            liquidityUsd: null
-          }
-        }));
+        const authorityFacts = new Map<string, Readonly<{
+          mintAuthorityRevoked?: boolean; freezeAuthorityRevoked?: boolean;
+        }>>();
+        for (const event of batch.events) {
+          if (!event.authorities) continue;
+          const prior = authorityFacts.get(event.mint);
+          authorityFacts.set(event.mint, prior ? { ...prior, ...event.authorities } : event.authorities);
+        }
+        const candidates = batch.candidates.map((candidate) => {
+          const facts = authorityFacts.get(candidate.mint);
+          return {
+            mint: candidate.mint,
+            observedAt: now.toISOString(),
+            source: 'solana' as const,
+            risk: {
+              mintAuthorityRevoked: facts?.mintAuthorityRevoked ?? null,
+              freezeAuthorityRevoked: facts?.freezeAuthorityRevoked ?? null,
+              liquidityUsd: null
+            }
+          };
+        });
         const decisions = runCycle(candidates, now);
         const sample = decisions.slice(0, 100).map((decision) => ({
           mint: decision.mint,

@@ -8,6 +8,10 @@ export type DiscoveryEvent = Readonly<{
   slot: number;
   occurredAt: string;
   evidenceId: string;
+  // Present only when this transaction contained SPL Token authority evidence
+  // (InitializeMint(2)/SetAuthority) targeting this mint. Absent means the
+  // current authority state is unknown, not that it is safe.
+  authorities?: Readonly<{ mintAuthorityRevoked?: boolean; freezeAuthorityRevoked?: boolean }>;
 }>;
 
 export type DiscoveryBatch = Readonly<{

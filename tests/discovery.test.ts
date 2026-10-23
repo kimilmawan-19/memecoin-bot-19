@@ -47,6 +47,14 @@ const raydium = ix(RAYDIUM_CPMM_PROGRAM, [175, 175, 109, 31, 13, 152, 155, 237],
 const raydiumPermission = ix(RAYDIUM_CPMM_PROGRAM, [63, 55, 254, 65, 49, 178, 89, 121],
   accounts(7, { 4: POOL, 5: MINT, 6: USDC }));
 
+const TOKEN = 'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA';
+const MINT2 = 'BS25eQTWCFzaqYGpeAuoDZaceS33zztBHLjKhQ1bpump';
+const AUTHORITY = Array(32).fill(7);
+
+function tokenIx(data: number[], accounts: string[]) {
+  return { programId: TOKEN, data: base58(data), accounts };
+}
+
 test('official discriminators replay Pump create/migration and Raydium CPMM pool events', () => {
   const raw = tx('sig', 42, [create, createV2, migrate, migrateV2, raydium, raydiumPermission]);
   const events = parseDiscoveryTransaction(raw, 'sig');
@@ -98,6 +106,49 @@ test('inner instructions are observed; forged logs, failed transactions and inva
   assert.throws(() => parseDiscoveryTransaction(tx('sig', 42, [
     { ...migrate, accounts: accounts(10, { 2: MINT, 9: POOL }) }
   ]), 'sig'), /PumpSwap/);
+});
+
+test('create transactions attach birth authority facts from inner InitializeMint2', () => {
+  const createOn = ix(PUMP_PROGRAM, [24, 30, 200, 40, 5, 28, 7, 119], accounts(1, { 0: MINT2 }));
+  const init = tokenIx([20, 6, ...AUTHORITY, 0], [MINT2, OTHER]);
+  const events = parseDiscoveryTransaction(
+    tx('sigA', 42, [createOn], [{ index: 0, instructions: [init] }]), 'sigA');
+  assert.equal(events.length, 1);
+  assert.deepEqual(events[0].authorities, { mintAuthorityRevoked: false, freezeAuthorityRevoked: true });
+});
+
+test('migration transactions attach revocation facts from inner SetAuthority', () => {
+  const migrateOn = ix(PUMP_PROGRAM, [155, 234, 231, 146, 236, 158, 162, 30],
+    accounts(10, { 2: MINT2, 8: PUMPSWAP_PROGRAM, 9: POOL }));
+  const events = parseDiscoveryTransaction(tx('sigM', 43, [migrateOn], [{
+    index: 0,
+    instructions: [tokenIx([6, 0, 0], [MINT2, OTHER]), tokenIx([6, 1, 0], [MINT2, OTHER])]
+  }]), 'sigM');
+  assert.equal(events.length, 1);
+  assert.deepEqual(events[0].authorities, { mintAuthorityRevoked: true, freezeAuthorityRevoked: true });
+});
+
+test('authority facts follow the newest evidence and zeroed pubkeys count as revoked', () => {
+  const migrateOn = ix(PUMP_PROGRAM, [155, 234, 231, 146, 236, 158, 162, 30],
+    accounts(10, { 2: MINT2, 8: PUMPSWAP_PROGRAM, 9: POOL }));
+  const init = tokenIx([0, 6, ...AUTHORITY, 1, ...AUTHORITY], [MINT2, POOL]);
+  const revokeMint = tokenIx([6, 0, 1, ...Array(32).fill(0)], [MINT2, OTHER]);
+  const transferFreeze = tokenIx([6, 1, 1, ...AUTHORITY], [MINT2, OTHER]);
+  const events = parseDiscoveryTransaction(tx('sigO', 44, [migrateOn], [{
+    index: 0,
+    instructions: [init, revokeMint, transferFreeze]
+  }]), 'sigO');
+  assert.deepEqual(events[0].authorities, { mintAuthorityRevoked: true, freezeAuthorityRevoked: false });
+});
+
+test('unrelated or foreign-mint token instructions attach no authority facts', () => {
+  const createOn = ix(PUMP_PROGRAM, [24, 30, 200, 40, 5, 28, 7, 119], accounts(1, { 0: MINT2 }));
+  const transfer = tokenIx([3, 1, 1], [MINT2, POOL]);
+  const foreign = tokenIx([6, 0, 0], [POOL, WSOL]);
+  const events = parseDiscoveryTransaction(
+    tx('sigN', 45, [createOn], [{ index: 0, instructions: [transfer, foreign] }]), 'sigN');
+  assert.equal(events.length, 1);
+  assert.equal(events[0].authorities, undefined);
 });
 
 test('candidate index deduplicates, preserves provenance and accepts migration before creation', () => {

@@ -23,6 +23,11 @@ type JournalLine = Readonly<{
   occurredAt: string;
   evidenceId: string;
   loggedAt: string;
+  // Optional authority facts (zero-credit, only from SPL Token evidence in
+  // the verified transaction). Old lines never carry them; readers must
+  // treat absence as unknown.
+  mintAuthorityRevoked?: boolean;
+  freezeAuthorityRevoked?: boolean;
 }>;
 
 // Append-only JSONL corpus of verified discovery events. Deduplication is by
@@ -71,7 +76,11 @@ export async function openEventJournal(path: string): Promise<EventJournal> {
           slot: event.slot,
           occurredAt: event.occurredAt,
           evidenceId: event.evidenceId,
-          loggedAt
+          loggedAt,
+          ...(typeof event.authorities?.mintAuthorityRevoked === 'boolean'
+            ? { mintAuthorityRevoked: event.authorities.mintAuthorityRevoked } : {}),
+          ...(typeof event.authorities?.freezeAuthorityRevoked === 'boolean'
+            ? { freezeAuthorityRevoked: event.authorities.freezeAuthorityRevoked } : {})
         };
         lines.push(JSON.stringify(line));
         pending.push(event.evidenceId);
@@ -96,5 +105,14 @@ function validateEvent(event: DiscoveryEvent): void {
       !Number.isSafeInteger(event.slot) || event.slot < 0 ||
       typeof event.evidenceId !== 'string' || !EVIDENCE.test(event.evidenceId)) {
     throw new Error('Invalid journal event');
+  }
+  if (event.authorities !== undefined) {
+    const mintKnown = event.authorities.mintAuthorityRevoked === undefined ||
+      typeof event.authorities.mintAuthorityRevoked === 'boolean';
+    const freezeKnown = event.authorities.freezeAuthorityRevoked === undefined ||
+      typeof event.authorities.freezeAuthorityRevoked === 'boolean';
+    const anyKnown = typeof event.authorities.mintAuthorityRevoked === 'boolean' ||
+      typeof event.authorities.freezeAuthorityRevoked === 'boolean';
+    if (!mintKnown || !freezeKnown || !anyKnown) throw new Error('Invalid journal event');
   }
 }

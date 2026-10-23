@@ -7,6 +7,7 @@ export const RAYDIUM_CPMM_PROGRAM = 'CPMMoo8L3F4NbTegBCKVNunggL7H1ZpdTHKxQB5qKP1
 const WSOL = 'So11111111111111111111111111111111111111112';
 const USDC = 'EPjFWdd5AufqSSqeM2q1NzybapC8G4wEGGkZwyTDt1v';
 const QUOTES = new Set([WSOL, USDC]);
+const TOKEN_PROGRAM = 'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA';
 const ALPHABET = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
 
 type Rule = Readonly<{ kind: DiscoveryEvent['kind']; mint: number; pool: number | null;
@@ -95,6 +96,93 @@ function instructionEvent(raw: unknown, slot: number, occurredAt: string,
     evidenceId: `solana:${signature}:${location}` };
 }
 
+function bytesFromBase58(value: unknown): number[] | null {
+  if (typeof value !== 'string' || value.length === 0 || value.length > 4096) return null;
+  let number = 0n;
+  for (const char of value) {
+    const digit = ALPHABET.indexOf(char);
+    if (digit < 0) return null;
+    number = number * 58n + BigInt(digit);
+  }
+  const bytes: number[] = [];
+  while (number > 0n) {
+    bytes.unshift(Number(number & 255n));
+    number >>= 8n;
+  }
+  bytes.unshift(...Array(value.match(/^1*/)?.[0].length ?? 0).fill(0));
+  return bytes;
+}
+
+function isZeroRun(bytes: number[], start: number, length: number): boolean {
+  if (bytes.length < start + length) return false;
+  for (let i = start; i < start + length; i++) if (bytes[i] !== 0) return false;
+  return true;
+}
+
+// Authority facts are derived only from SPL Token CPIs visible in this one
+// verified transaction: InitializeMint (tag 0) / InitializeMint2 (tag 20)
+// set the birth state, SetAuthority (tag 6; AuthorityType 0 mint, 1 freeze)
+// updates it. A zeroed authority pubkey or a COption::None transfer counts
+// as revoked. Missing evidence stays missing — never assumed.
+type AuthorityState = { mintAuthorityRevoked?: boolean; freezeAuthorityRevoked?: boolean };
+
+function authorityStates(message: Record<string, unknown>, meta: Record<string, unknown>): Map<string, Readonly<AuthorityState>> {
+  const states = new Map<string, AuthorityState>();
+  const outer = Array.isArray(message.instructions) ? message.instructions : [];
+  const groups = Array.isArray(meta.innerInstructions) ? meta.innerInstructions : [];
+  const apply = (raw: unknown): void => {
+    const ix = record(raw);
+    if (!ix || ix.programId !== TOKEN_PROGRAM) return;
+    const bytes = bytesFromBase58(ix.data);
+    const mint = account(ix.accounts, 0);
+    if (!bytes || !mint) return;
+    const state = states.get(mint) ?? {};
+    if ((bytes[0] === 0 || bytes[0] === 20) && bytes.length >= 34) {
+      state.mintAuthorityRevoked = isZeroRun(bytes, 2, 32);
+      if (bytes.length >= 35 && bytes[34] === 0) state.freezeAuthorityRevoked = true;
+      else if (bytes.length >= 67 && bytes[34] === 1) state.freezeAuthorityRevoked = isZeroRun(bytes, 35, 32);
+      states.set(mint, state);
+      return;
+    }
+    if (bytes[0] === 6 && bytes.length >= 3 && (bytes[1] === 0 || bytes[1] === 1)) {
+      if (bytes[1] === 0) {
+        if (bytes[2] === 0) state.mintAuthorityRevoked = true;
+        else if (bytes[2] === 1 && bytes.length >= 35) state.mintAuthorityRevoked = isZeroRun(bytes, 3, 32);
+      } else {
+        if (bytes[2] === 0) state.freezeAuthorityRevoked = true;
+        else if (bytes[2] === 1 && bytes.length >= 35) state.freezeAuthorityRevoked = isZeroRun(bytes, 3, 32);
+      }
+      states.set(mint, state);
+    }
+  };
+  for (let i = 0; i < outer.length; i++) {
+    apply(outer[i]);
+    for (const groupRaw of groups) {
+      const group = record(groupRaw);
+      if (group && group.index === i && Array.isArray(group.instructions)) {
+        for (const inner of group.instructions) apply(inner);
+      }
+    }
+  }
+  return states;
+}
+
+function attachAuthorityFacts(
+  message: Record<string, unknown>, meta: Record<string, unknown>,
+  events: readonly DiscoveryEvent[]
+): readonly DiscoveryEvent[] {
+  if (events.length === 0) return events;
+  const states = authorityStates(message, meta);
+  if (states.size === 0) return events;
+  return events.map((event) => {
+    const state = states.get(event.mint);
+    if (!state || (state.mintAuthorityRevoked === undefined && state.freezeAuthorityRevoked === undefined)) {
+      return event;
+    }
+    return { ...event, authorities: Object.freeze({ ...state }) };
+  });
+}
+
 // Only successful, timestamped, parsed transactions yield evidence. Logs and
 // token metadata are never treated as authoritative instructions.
 export function parseDiscoveryTransaction(raw: unknown, signature: string): readonly DiscoveryEvent[] {
@@ -117,7 +205,9 @@ export function parseDiscoveryTransaction(raw: unknown, signature: string): read
     const event = instructionEvent(message.instructions[i], tx.slot as number, occurredAt, signature, `outer-${i}`);
     if (event) events.push(event);
   }
-  if (meta.innerInstructions === null || meta.innerInstructions === undefined) return events;
+  if (meta.innerInstructions === null || meta.innerInstructions === undefined) {
+    return attachAuthorityFacts(message, meta, events);
+  }
   if (!Array.isArray(meta.innerInstructions) || meta.innerInstructions.length > 128) {
     throw new Error('Invalid discovery inner instructions');
   }
@@ -131,5 +221,5 @@ export function parseDiscoveryTransaction(raw: unknown, signature: string): read
       if (event) events.push(event);
     }
   }
-  return events;
+  return attachAuthorityFacts(message, meta, events);
 }

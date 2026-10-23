@@ -39,6 +39,38 @@ test('event journal appends JSONL, dedupes by evidenceId, and reloads after reop
   }
 });
 
+test('event journal persists optional authority facts and omits them when unknown', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'helius-journal-'));
+  const path = join(directory, 'discovered-events.jsonl');
+  try {
+    const withFacts: DiscoveryEvent = {
+      ...event,
+      evidenceId: `solana:${'6'.repeat(87)}:outer-2`,
+      authorities: { mintAuthorityRevoked: true, freezeAuthorityRevoked: true }
+    };
+    const partial: DiscoveryEvent = {
+      ...event,
+      evidenceId: `solana:${'7'.repeat(87)}:outer-2`,
+      authorities: { mintAuthorityRevoked: false }
+    };
+    const journal = await openEventJournal(path);
+    assert.equal(await journal.append([withFacts, partial, event], '2026-10-20T04:00:01.000Z'), 3);
+    const lines = (await readFile(path, 'utf8')).trim().split('\n').map((line) => JSON.parse(line) as Record<string, unknown>);
+    assert.deepEqual([lines[0].mintAuthorityRevoked, lines[0].freezeAuthorityRevoked], [true, true]);
+    assert.equal(lines[1].mintAuthorityRevoked, false);
+    assert.equal('freezeAuthorityRevoked' in lines[1], false);
+    assert.equal('mintAuthorityRevoked' in lines[2], false);
+
+    const bad = { ...event, evidenceId: `solana:${'8'.repeat(87)}:outer-2`, authorities: { mintAuthorityRevoked: 'yes', freezeAuthorityRevoked: true } };
+    await assert.rejects(journal.append([bad as unknown as DiscoveryEvent], '2026-10-20T04:00:02.000Z'),
+      /Invalid journal event/);
+    // The rejected batch must not have written anything.
+    assert.equal((await readFile(path, 'utf8')).trim().split('\n').length, 3);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
 test('event journal rejects invalid events and timestamps', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'helius-journal-'));
   const path = join(directory, 'discovered-events.jsonl');
