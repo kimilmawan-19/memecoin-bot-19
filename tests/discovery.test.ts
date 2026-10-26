@@ -151,6 +151,35 @@ test('unrelated or foreign-mint token instructions attach no authority facts', (
   assert.equal(events[0].authorities, undefined);
 });
 
+test('jsonParsed initializeMint2 (production encoding) attaches birth facts', () => {
+  const createOn = ix(PUMP_PROGRAM, [24, 30, 200, 40, 5, 28, 7, 119], accounts(1, { 0: MINT2 }));
+  const init = {
+    program: 'spl-token', programId: TOKEN, accounts: [MINT2, POOL],
+    parsed: { type: 'initializeMint2', info: { decimals: 6, mintAuthority: PUMP_PROGRAM, freezeAuthority: null } }
+  };
+  const events = parseDiscoveryTransaction(
+    tx('sigP', 46, [createOn], [{ index: 0, instructions: [init] }]), 'sigP');
+  assert.equal(events.length, 1);
+  assert.deepEqual(events[0].authorities, { mintAuthorityRevoked: false, freezeAuthorityRevoked: true });
+});
+
+test('jsonParsed setAuthority revocations attach revoked facts, transfers attach active', () => {
+  const migrateOn = ix(PUMP_PROGRAM, [155, 234, 231, 146, 236, 158, 162, 30],
+    accounts(10, { 2: MINT2, 8: PUMPSWAP_PROGRAM, 9: POOL }));
+  const revokeMint = {
+    program: 'spl-token', programId: TOKEN, accounts: [MINT2, POOL],
+    parsed: { type: 'setAuthority', info: { authorityType: 'MintTokens', newAuthority: null } }
+  };
+  const transferFreeze = {
+    program: 'spl-token', programId: TOKEN, accounts: [MINT2, POOL],
+    parsed: { type: 'setAuthority', info: { authorityType: 'FreezeTokens', newAuthority: PUMP_PROGRAM } }
+  };
+  const events = parseDiscoveryTransaction(tx('sigQ', 47, [migrateOn], [{
+    index: 0, instructions: [revokeMint, transferFreeze]
+  }]), 'sigQ');
+  assert.deepEqual(events[0].authorities, { mintAuthorityRevoked: true, freezeAuthorityRevoked: false });
+});
+
 test('candidate index deduplicates, preserves provenance and accepts migration before creation', () => {
   const index = new DiscoveryIndex();
   const migration = parseDiscoveryTransaction(tx('migration', 12, [migrate]), 'migration')[0];
