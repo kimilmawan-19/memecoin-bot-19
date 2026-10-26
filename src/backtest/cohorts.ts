@@ -3,12 +3,18 @@
 import type { BacktestCandidate, Candle } from './candles.ts';
 
 export type HorizonKey = 'h24' | 'h48' | 'd7';
+export type LaggedHorizonKey = 'h24' | 'h48';
 
 export const HORIZON_MS: Readonly<Record<HorizonKey, number>> = {
   h24: 24 * 3_600_000,
   h48: 48 * 3_600_000,
   d7: 7 * 86_400_000
 };
+
+// Q1: momentum rules are only honest when the return is measured AFTER the
+// filter's own information window — entry2 is the first bar after
+// occurred+6h, the earliest moment the 6h feature could be known live.
+export const MOMENTUM_DELAY_MS = 6 * 3_600_000;
 
 export type CohortLabel = Readonly<{
   entryTimeMs: number | null;
@@ -19,9 +25,20 @@ export type CohortLabel = Readonly<{
   // cover the full horizon, never interpolated from a shorter tail.
   returns: Readonly<{ h24: number | null; h48: number | null; d7: number | null }>;
   resolved: Readonly<{ h24: boolean; h48: boolean; d7: boolean }>;
+  entry2: Readonly<{
+    timeMs: number | null;
+    price: number | null;
+    returns: Readonly<{ h24: number | null; h48: number | null }>;
+    resolved: Readonly<{ h24: boolean; h48: boolean }>;
+  }>;
   maxDrawdownPct: number | null;
   mfePct: number | null;
   maePct: number | null;
+  // Q2: death = a run of `deathZeroBars` consecutive grid slots that are
+  // missing from the series (GeckoTerminal does not emit volume-zero bars)
+  // or present with zero volume, starting after the grace period. Runs only
+  // inside the observed span count — a series ending is a data tail, not a
+  // death.
   deathTimeMs: number | null;
   diedBefore48h: boolean | null;
 }>;
@@ -34,6 +51,9 @@ export type CohortFeatures = Readonly<{
   nextSixHourVolume: number | null;
   volumeDecayRatio: number | null;
   first6hReturnPct: number | null;
+  // Q2 feature: share of live (present, v>0) grid slots in hours 2..6 after
+  // graduation — known by the 6h entry2 moment, so safe for momentum rules.
+  coverage2to6h: number | null;
   mintAuthorityRevoked: boolean | null;
   freezeAuthorityRevoked: boolean | null;
 }>;
@@ -69,6 +89,14 @@ function sumVolume(series: readonly Candle[], fromMs: number, toMs: number): num
   return total;
 }
 
+function countLive(series: readonly Candle[], fromMs: number, toMs: number): number {
+  let total = 0;
+  for (const candle of series) {
+    if (candle.t >= fromMs && candle.t < toMs && candle.v > 0) total++;
+  }
+  return total;
+}
+
 // Last close at or before targetMs; null when the series does not reach it.
 function closeAtOrBefore(series: readonly Candle[], targetMs: number): number | null {
   let value: number | null = null;
@@ -79,13 +107,26 @@ function closeAtOrBefore(series: readonly Candle[], targetMs: number): number | 
   return value;
 }
 
-function findDeathTime(series: readonly Candle[], fromMs: number, graceMs: number, zeroBars: number,
-  intervalMs: number): number | null {
+function findDeathTime(series: readonly Candle[], fromMs: number, graceMs: number,
+  deadRunBars: number, intervalMs: number): number | null {
+  if (series.length === 0) return null;
+  const volume = new Map<number, number>();
+  for (const candle of series) volume.set(candle.t, candle.v);
+  const startT = series[0].t;
+  const endT = series[series.length - 1].t;
+  const graceUntil = fromMs + graceMs;
   let run = 0;
-  for (const candle of series) {
-    if (candle.t < fromMs + graceMs) continue;
-    run = candle.v === 0 ? run + 1 : 0;
-    if (run === zeroBars) return candle.t - (zeroBars - 1) * intervalMs;
+  let runStart = 0;
+  for (let t = startT; t <= endT; t += intervalMs) {
+    const v = volume.get(t);
+    const dead = v === undefined || v === 0;
+    if (!dead) {
+      run = 0;
+      continue;
+    }
+    if (run === 0) runStart = t;
+    run++;
+    if (run >= deadRunBars && runStart >= graceUntil) return runStart;
   }
   return null;
 }
@@ -105,6 +146,27 @@ export function labelCohort(candidate: BacktestCandidate, candles: readonly Cand
     const close = closeAtOrBefore(candles, candidate.occurredAtMs + HORIZON_MS[key]);
     return close === null ? null : (close / entryPrice - 1) * 100;
   };
+
+  const momentumAtMs = candidate.occurredAtMs + MOMENTUM_DELAY_MS;
+  const entry2 = candles.find((candle) => candle.t >= momentumAtMs + entryDelayMs) ?? null;
+  const entry2Price = entry2 ? entry2.c : null;
+  const laggedReturns: Readonly<{ h24: number | null; h48: number | null }> = {
+    h24: laggedValue('h24'),
+    h48: laggedValue('h48')
+  };
+  const laggedResolved: Readonly<{ h24: boolean; h48: boolean }> = {
+    h24: laggedDone('h24'),
+    h48: laggedDone('h48')
+  };
+  function laggedDone(key: LaggedHorizonKey): boolean {
+    return observedUntilMs !== null && observedUntilMs >= momentumAtMs + HORIZON_MS[key];
+  }
+  function laggedValue(key: LaggedHorizonKey): number | null {
+    if (entry2 === null || entry2Price === null || entry2Price <= 0) return null;
+    if (!laggedDone(key)) return null;
+    const close = closeAtOrBefore(candles, momentumAtMs + HORIZON_MS[key]);
+    return close === null ? null : (close / entry2Price - 1) * 100;
+  }
 
   let maxDrawdownPct: number | null = null;
   let mfePct: number | null = null;
@@ -139,6 +201,12 @@ export function labelCohort(candidate: BacktestCandidate, candles: readonly Cand
     bars: candles.length,
     returns: { h24: horizonValue('h24'), h48: horizonValue('h48'), d7: horizonValue('d7') },
     resolved: { h24: horizonResolved('h24'), h48: horizonResolved('h48'), d7: horizonResolved('d7') },
+    entry2: {
+      timeMs: entry2 ? entry2.t : null,
+      price: entry2Price,
+      returns: laggedReturns,
+      resolved: laggedResolved
+    },
     maxDrawdownPct,
     mfePct,
     maePct,
@@ -159,8 +227,10 @@ export function featureCohort(candidate: BacktestCandidate, candles: readonly Ca
   const entryPrice = label.entryPrice;
   const first6hClose = label.entryTimeMs === null || entryPrice === null || entryPrice <= 0
     ? null
-    : closeAtOrBefore(candles, candidate.occurredAtMs + 6 * 3_600_000);
-  const enough6h = label.observedUntilMs !== null && candidate.occurredAtMs + 6 * 3_600_000 <= label.observedUntilMs;
+    : closeAtOrBefore(candles, candidate.occurredAtMs + MOMENTUM_DELAY_MS);
+  const enough6h = label.observedUntilMs !== null && candidate.occurredAtMs + MOMENTUM_DELAY_MS <= label.observedUntilMs;
+  const windowLive = countLive(candles, candidate.occurredAtMs + 2 * 3_600_000, candidate.occurredAtMs + MOMENTUM_DELAY_MS);
+  const windowSlots = Math.floor((MOMENTUM_DELAY_MS - 2 * 3_600_000) / options.intervalMs);
   return {
     sourceId: candidate.sourceId,
     kind: candidate.kind,
@@ -173,6 +243,7 @@ export function featureCohort(candidate: BacktestCandidate, candles: readonly Ca
     first6hReturnPct: enough6h && first6hClose !== null && entryPrice !== null && entryPrice > 0
       ? (first6hClose / entryPrice - 1) * 100
       : null,
+    coverage2to6h: enough6h && windowSlots > 0 ? windowLive / windowSlots : null,
     mintAuthorityRevoked: candidate.mintAuthorityRevoked ?? null,
     freezeAuthorityRevoked: candidate.freezeAuthorityRevoked ?? null
   };

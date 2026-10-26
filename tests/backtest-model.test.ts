@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
-  DEFAULT_COHORT_OPTIONS, buildCohortRows, featureCohort, labelCohort
+  DEFAULT_COHORT_OPTIONS, buildCohortRows, featureCohort, labelCohort, type CohortRow
 } from '../src/backtest/cohorts.ts';
 import { BASELINE_RULES, evaluateCohorts } from '../src/backtest/evaluate.ts';
 import type { BacktestCandidate, Candle } from '../src/backtest/candles.ts';
@@ -91,11 +91,12 @@ test('buildCohortRows reads every pool through the injected source', async () =>
   assert.equal(rows[1].label.entryPrice, null);
 });
 
-test('walk-forward evaluation computes honest metrics over resolved rows only', () => {
-  const mk = (overrides: {
-    occurredAtMs?: number; entry?: boolean; h24?: number | null; resolved?: boolean;
-    died?: boolean | null; revoked?: boolean | null;
-  }) => ({
+function mk(overrides: {
+  occurredAtMs?: number; entry?: boolean; h24?: number | null; resolved?: boolean;
+  died?: boolean | null; revoked?: boolean | null;
+  entry2H24?: number | null; entry2Resolved?: boolean;
+}): CohortRow {
+  return {
     mint: MINT, pool: POOL, sourceId: 'pumpfun',
     occurredAtMs: overrides.occurredAtMs ?? OCCURRED,
     label: {
@@ -105,6 +106,12 @@ test('walk-forward evaluation computes honest metrics over resolved rows only', 
       bars: 100,
       returns: { h24: overrides.h24 ?? null, h48: null, d7: null },
       resolved: { h24: overrides.resolved === true, h48: false, d7: false },
+      entry2: {
+        timeMs: OCCURRED + 6 * 3_600_000 + 300_000,
+        price: 110,
+        returns: { h24: overrides.entry2H24 ?? null, h48: null },
+        resolved: { h24: overrides.entry2Resolved === true, h48: false }
+      },
       maxDrawdownPct: -10, mfePct: 20, maePct: -20, deathTimeMs: null,
       diedBefore48h: overrides.died ?? null
     },
@@ -112,10 +119,14 @@ test('walk-forward evaluation computes honest metrics over resolved rows only', 
       sourceId: 'pumpfun', kind: 'PUMPSWAP_MIGRATED',
       occurredHourUtc: new Date(overrides.occurredAtMs ?? OCCURRED).getUTCHours(),
       firstHourVolume: 10, nextSixHourVolume: 10, volumeDecayRatio: 1,
-      first6hReturnPct: 5, mintAuthorityRevoked: overrides.revoked ?? null,
+      first6hReturnPct: 5, coverage2to6h: null,
+      mintAuthorityRevoked: overrides.revoked ?? null,
       freezeAuthorityRevoked: null
     }
-  });
+  };
+}
+
+test('walk-forward evaluation computes honest metrics over resolved rows only', () => {
   const rows = [
     mk({ h24: 10, resolved: true, died: false, revoked: true }),
     mk({ h24: -30, resolved: true, died: true }),
@@ -136,4 +147,70 @@ test('walk-forward evaluation computes honest metrics over resolved rows only', 
   assert.equal(report.byDay.length, 1);
   assert.equal(report.byDay[0].rows, 2);
   assert.equal(report.resolved, 2);
+});
+
+test('entry2 labels measure lagged returns from the 6h momentum moment', () => {
+  const candles: Candle[] = [];
+  for (let i = 0; i <= 360; i++) {
+    const close = i === 0 ? 100 : i <= 72 ? 110 : i <= 144 ? 150 : 60;
+    candles.push({ t: OCCURRED + 300_000 + i * 300_000, o: close, h: close, l: close, c: close, v: 10 });
+  }
+  const label = labelCohort(candidate(), candles);
+  assert.equal(label.entryPrice, 100);
+  assert.equal(label.entry2.price, 110);
+  assert.equal(label.entry2.timeMs, OCCURRED + 300_000 + 72 * 300_000);
+  assert.equal(Math.round((label.returns.h24 as number) * 100) / 100, -40);
+  assert.equal(Math.round((label.entry2.returns.h24 as number) * 100) / 100, -45.45);
+  assert.equal(label.entry2.resolved.h48, false);
+  assert.equal(label.entry2.returns.h48, null);
+});
+
+test('death detector fires on missing-bar runs and ignores data tails', () => {
+  const bars: Candle[] = [];
+  const bar = (i: number): Candle => ({
+    t: OCCURRED + 300_000 + i * 300_000, o: 1, h: 1, l: 1, c: 1, v: 5
+  });
+  for (let i = 0; i < 48; i++) bars.push(bar(i));
+  for (let i = 128; i < 158; i++) bars.push(bar(i)); // 80-slot hole from slot 48
+  const label = labelCohort(candidate(), bars);
+  assert.equal(label.deathTimeMs, OCCURRED + 300_000 + 48 * 300_000);
+  assert.equal(label.diedBefore48h, true);
+
+  const tailOnly: Candle[] = [];
+  for (let i = 0; i < 48; i++) tailOnly.push(bar(i));
+  const tailLabel = labelCohort(candidate(), tailOnly);
+  assert.equal(tailLabel.deathTimeMs, null);
+  assert.equal(tailLabel.diedBefore48h, null);
+});
+
+test('winsorized expectancy and profit factor tame sub-sen entry outliers', () => {
+  const rows = [
+    mk({ h24: 10, resolved: true }),
+    mk({ h24: -30, resolved: true }),
+    mk({ h24: 5000, resolved: true })
+  ];
+  const report = evaluateCohorts(rows, [{ name: 'enter-all', predicate: () => true }], 'h24', 2.5, 1000);
+  const all = report.rules[0];
+  assert.equal(all.grossExpectancyPct, 1660);
+  assert.equal(all.winsorizedExpectancyPct, 326.6667);
+  assert.equal(all.netWinsorizedExpectancyPct, 324.1667);
+  assert.equal(all.profitFactor, 167);
+  assert.equal(all.profitFactorWinsorized, 33.6667);
+});
+
+test('sixHours rules resolve on lagged labels only, never on occurrence returns', () => {
+  const rows = [
+    mk({ resolved: true, h24: -40, entry2Resolved: true, entry2H24: -5 }),
+    mk({ resolved: true, h24: -90 }),
+    mk({ resolved: false })
+  ];
+  const lagged: typeof BASELINE_RULES[number] = {
+    name: 'always', predicate: () => true, entryMode: 'sixHours'
+  };
+  const report = evaluateCohorts(rows, [{ name: 'enter-all', predicate: () => true }, lagged], 'h24');
+  assert.equal(report.rules[0].resolved, 2);
+  assert.equal(report.rules[0].grossExpectancyPct, -65);
+  assert.equal(report.rules[1].entryMode, 'sixHours');
+  assert.equal(report.rules[1].resolved, 1);
+  assert.equal(report.rules[1].grossExpectancyPct, -5);
 });

@@ -176,11 +176,14 @@ export async function harvestWindows(
           candles: merged.length, oldestT: mergedOldest, newestT: mergedNewest
         });
       }
-    } catch {
+    } catch (error) {
       // Existing cache and meta stay untouched so the next run retries; the
-      // failure itself is always logged, never silent.
+      // failure itself is always logged, never silent — with a bounded error
+      // reason so transient-transport diagnosis is possible from the log alone.
       counts.failed++;
-      await log({ mode: 'harvest-failed', pool: window.pool, pages });
+      const reason = error instanceof Error ? error.message : 'Unknown error';
+      await log({ mode: 'harvest-failed', pool: window.pool, pages,
+        reason: reason.length > 160 ? `${reason.slice(0, 157)}...` : reason });
     }
   }
   return counts;

@@ -1,24 +1,35 @@
 // P1: baseline model evaluation over cohort rows. Rule predicates are pure
 // functions of a row; metrics are computed only over rows whose horizon is
-// resolved, and cohort-day breakdowns act as the walk-forward consistency
-// check for label-based evaluation (no training involved in baselines).
-import type { CohortRow, HorizonKey } from './cohorts.ts';
+// resolved. Rules that consume features only knowable at time X must enter
+// from X (entryMode 'sixHours' → label.entry2), otherwise they are
+// descriptive statistics with look-ahead, not tradeable expectancy.
+// Means and profit factors are additionally reported winsorized per trade
+// (clamp to [-100%, +winCapPct]) because a single sub-sen entry print can
+// otherwise move a mean into the millions of percent.
+import type { CohortRow, HorizonKey, LaggedHorizonKey } from './cohorts.ts';
+
+export type EntryMode = 'occurrence' | 'sixHours';
 
 export type EvalRule = Readonly<{
   name: string;
   predicate: (row: CohortRow) => boolean;
+  entryMode?: EntryMode;
 }>;
 
 export type RuleMetrics = Readonly<{
   rule: string;
+  entryMode: EntryMode;
   entered: number;
   resolved: number;
   unresolved: number;
   winRate: number | null;
   grossExpectancyPct: number | null;
   netExpectancyPct: number | null;
+  winsorizedExpectancyPct: number | null;
+  netWinsorizedExpectancyPct: number | null;
   medianPct: number | null;
   profitFactor: number | null;
+  profitFactorWinsorized: number | null;
   deathRate48h: number | null;
   medianMaePct: number | null;
   medianMfePct: number | null;
@@ -36,59 +47,85 @@ export type DayMetrics = Readonly<{
 export type EvalReport = Readonly<{
   horizon: HorizonKey;
   netCostPct: number;
+  winCapPct: number;
   rows: number;
   resolved: number;
   rules: readonly RuleMetrics[];
   byDay: readonly DayMetrics[];
 }>;
 
+const LAGGED_HORIZONS: ReadonlySet<string> = new Set(['h24', 'h48']);
+
 export function evaluateCohorts(
   rows: readonly CohortRow[],
   rules: readonly EvalRule[],
   horizon: HorizonKey,
-  netCostPct = 2.5
+  netCostPct = 2.5,
+  winCapPct = 1000
 ): EvalReport {
-  const resolvedAll = rows.filter((row) => row.label.entryPrice !== null && row.label.resolved[horizon]);
+  const resolvedAll = rows.filter((row) => resolvedValue(row, horizon, 'occurrence') !== null);
   return {
     horizon,
     netCostPct,
+    winCapPct,
     rows: rows.length,
     resolved: resolvedAll.length,
-    rules: rules.map((rule) => computeMetrics(rule, rows, horizon, netCostPct)),
+    rules: rules.map((rule) => computeMetrics(rule, rows, horizon, netCostPct, winCapPct)),
     byDay: dayBreakdown(resolvedAll, horizon)
   };
 }
 
-function isResolved(row: CohortRow, horizon: HorizonKey): boolean {
-  return row.label.entryPrice !== null && row.label.resolved[horizon];
+function resolvedValue(row: CohortRow, horizon: HorizonKey, mode: EntryMode): number | null {
+  if (mode === 'sixHours') {
+    if (!LAGGED_HORIZONS.has(horizon)) return null;
+    const key = horizon as LaggedHorizonKey;
+    if (!row.label.entry2.resolved[key]) return null;
+    return row.label.entry2.returns[key];
+  }
+  if (row.label.entryPrice === null || !row.label.resolved[horizon]) return null;
+  return row.label.returns[horizon];
+}
+
+function clamp(value: number, cap: number): number {
+  return Math.min(Math.max(value, -100), cap);
 }
 
 function computeMetrics(rule: EvalRule, rows: readonly CohortRow[], horizon: HorizonKey,
-  netCostPct: number): RuleMetrics {
+  netCostPct: number, winCapPct: number): RuleMetrics {
+  const mode: EntryMode = rule.entryMode ?? 'occurrence';
   const entered = rows.filter(rule.predicate);
-  const resolved = entered.filter((row) => isResolved(row, horizon));
-  const values = resolved.map((row) => row.label.returns[horizon] as number);
+  const values: number[] = [];
+  for (const row of entered) {
+    const value = resolvedValue(row, horizon, mode);
+    if (value !== null) values.push(value);
+  }
   const wins = values.filter((value) => value > 0);
   const losses = values.filter((value) => value <= 0);
+  const winsorized = values.map((value) => clamp(value, winCapPct));
+  const wWins = winsorized.filter((value) => value > 0);
+  const wLosses = winsorized.filter((value) => value <= 0);
   const grossSum = sum(values);
   const lossAbs = Math.abs(sum(losses));
+  const wLossAbs = Math.abs(sum(wLosses));
   const judged = entered.filter((row) => row.label.diedBefore48h !== null);
   const died = judged.filter((row) => row.label.diedBefore48h === true);
   const maes = entered.map((row) => row.label.maePct).filter((value): value is number => value !== null);
   const mfe = entered.map((row) => row.label.mfePct).filter((value): value is number => value !== null);
   return {
     rule: rule.name,
+    entryMode: mode,
     entered: entered.length,
-    resolved: resolved.length,
-    unresolved: entered.length - resolved.length,
+    resolved: values.length,
+    unresolved: entered.length - values.length,
     winRate: values.length === 0 ? null : round(wins.length / values.length * 100),
     grossExpectancyPct: values.length === 0 ? null : round(grossSum / values.length),
     netExpectancyPct: values.length === 0 ? null : round(grossSum / values.length - netCostPct),
+    winsorizedExpectancyPct: winsorized.length === 0 ? null : round(sum(winsorized) / winsorized.length),
+    netWinsorizedExpectancyPct: winsorized.length === 0 ? null : round(sum(winsorized) / winsorized.length - netCostPct),
     medianPct: values.length === 0 ? null : round(median(values)),
     profitFactor: lossAbs === 0 ? null : round(sum(wins) / lossAbs),
+    profitFactorWinsorized: wLossAbs === 0 ? null : round(sum(wWins) / wLossAbs),
     deathRate48h: judged.length === 0 ? null : round(died.length / judged.length * 100),
-    // Medians, not means: a handful of sub-cent entry prints in sparse
-    // pump.fun series explode percentage means into meaningless numbers.
     medianMaePct: maes.length === 0 ? null : round(median(maes)),
     medianMfePct: mfe.length === 0 ? null : round(median(mfe))
   };
@@ -131,17 +168,46 @@ function round(value: number): number {
   return Math.round(value * 10000) / 10000;
 }
 
+// Rules consuming 0..6h information enter from 6h (entryMode sixHours) so
+// their expectancy stays tradeable; 'enter-all'/'pumpfun-source'/'quiet-hour'
+// only use information available at the occurrence-minute entry.
 export const BASELINE_RULES: readonly EvalRule[] = [
   { name: 'enter-all', predicate: () => true },
   { name: 'pumpfun-source', predicate: (row) => row.sourceId === 'pumpfun' },
-  { name: 'decay-not-collapsed', predicate: (row) => row.features.volumeDecayRatio === null || row.features.volumeDecayRatio >= 0.05 },
-  { name: 'first6h-green', predicate: (row) => row.features.first6hReturnPct !== null && row.features.first6hReturnPct > 0 },
-  { name: 'mint-authority-revoked', predicate: (row) => row.features.mintAuthorityRevoked === true },
   { name: 'quiet-hour-entry', predicate: (row) => row.features.occurredHourUtc >= 22 || row.features.occurredHourUtc < 8 },
-  { name: 'decay-and-green', predicate: (row) =>
-    (row.features.volumeDecayRatio === null || row.features.volumeDecayRatio >= 0.05) &&
-    row.features.first6hReturnPct !== null && row.features.first6hReturnPct > 0 },
-  { name: 'green-and-revoked', predicate: (row) =>
-    row.features.first6hReturnPct !== null && row.features.first6hReturnPct > 0 &&
-    row.features.mintAuthorityRevoked === true }
+  { name: 'mint-authority-revoked', predicate: (row) => row.features.mintAuthorityRevoked === true },
+  {
+    name: 'first6h-green',
+    predicate: (row) => row.features.first6hReturnPct !== null && row.features.first6hReturnPct > 0,
+    entryMode: 'sixHours'
+  },
+  {
+    name: 'decay-not-collapsed',
+    predicate: (row) => row.features.volumeDecayRatio === null || row.features.volumeDecayRatio >= 0.05,
+    entryMode: 'sixHours'
+  },
+  {
+    name: 'alive-at-6h',
+    predicate: (row) => row.label.deathTimeMs === null || row.label.deathTimeMs > row.occurredAtMs + 6 * 3_600_000,
+    entryMode: 'sixHours'
+  },
+  {
+    name: 'trade-density-ok',
+    predicate: (row) => row.features.coverage2to6h !== null && row.features.coverage2to6h >= 0.25,
+    entryMode: 'sixHours'
+  },
+  {
+    name: 'green-and-dense',
+    predicate: (row) =>
+      row.features.first6hReturnPct !== null && row.features.first6hReturnPct > 0 &&
+      row.features.coverage2to6h !== null && row.features.coverage2to6h >= 0.25,
+    entryMode: 'sixHours'
+  },
+  {
+    name: 'green-and-revoked',
+    predicate: (row) =>
+      row.features.first6hReturnPct !== null && row.features.first6hReturnPct > 0 &&
+      row.features.mintAuthorityRevoked === true,
+    entryMode: 'sixHours'
+  }
 ];

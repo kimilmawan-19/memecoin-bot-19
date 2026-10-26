@@ -289,6 +289,7 @@ test('harvest failures never corrupt existing cache or meta', async () => {
     assert.equal(counts.failed, 1);
     assert.deepEqual(await store.load(POOL), series(T0, 6));
     assert.equal(logs[0]?.mode, 'harvest-failed');
+    assert.equal(logs[0]?.reason, 'transport boom');
 
     const freshGecko = new FakeGecko(new Map(), 'throws');
     const freshCounts = await harvestWindows(

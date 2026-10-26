@@ -93,15 +93,9 @@ credits sama sekali).
 **Caveat interpretasi yang WAJIB dibaca sebelum memakai angka ini** (semuanya terbukti di
 run pertama 23 Okt pada 384 pool):
 
-- **Aturan `first6h-green`/`decay-and-green` mengandung look-ahead**: filternya memakai 6 jam
-  data sementara label return diukur dari entri menit-1. Angka +83%/PF 4.3 = statistik deskriptif
-  kohort ("pool yang hijau 6 jam pertama cenderung pump lagi"), BUKAN expectancy tradeable.
-  Versi tradeable butuh label ber-entry-delay (kandidat iterasi berikutnya).
-- **Eksplosi persentase pada deret tipis**: harga sub-sen di bar pertama membuat mean % tak
-  bermakna (MFE mean pernah 3 juta %); gunakan median/PF, jangan mean mentah.
-- **`deathRate48h` ≈ 0 karena GT tidak memancarkan bar v=0** — kematian pool tampil sebagai
-  *lubang* pada deret, bukan bar nol. Kriteria death harus diganti ke coverage-window (lubang
-  ≥ N jam) sebelum angka death dipercaya.
+- ~~Aturan `first6h-green` dkk mengandung look-ahead~~ **DIPERBAIKI 26 Okt (Q1):** setiap aturan yang memakai fitur 0–6 jam kini di-evaluate dari **entry2** (bar pertama setelah occurred+6h — `entryMode: 'sixHours'`). Verdict data nyata h24-lagged: `first6h-green` n=100, winsorized gross +1,49% → **net -1,01%, PF-winsor 1,05, median -1,04%** — edge momentum naif HILANG saat diuji jujur. Filter lain ikut mati: `trade-density-ok` -20%, `alive-at-6h` -4,4%, `green-and-dense` -12,2% net.
+- ~~`deathRate48h ≈ 0` karena GT tidak memancarkan bar v=0~~ **DIPERBAIKI 26 Okt (Q2):** death kini = run ≥72 slot grid yang HILANG dari deret (atau v=0) setelah grace 2 jam, hanya di dalam span terobservasi (ekor data ≠ kematian). Baseline nyata: **82,7% pool mati ≤48 jam** (enter-all), 67% pada kohort green-6h, 45% pada green-and-dense — filter cohort menurunkan death rate tapi tidak membalik expectancy.
+- **Winsorisasi (Q3, 26 Okt):** mean/PF per-trade di-cap [-100%, +1000%] dan dilaporkan berdampingan (`winsorizedExpectancyPct`, `profitFactorWinsorized`) — satu entri sub-sen menaikkan mean ke +739.826% dan tidak ada yang boleh membacanya mentah; angka yang bisa dipercaya adalah winsorized + median.
 - **Coverage 6% median = kombinasi realitas dan artefak**: pump lama yang setengah mati hanya
   punya bar saat ada trade (realita), tapi survivorship juga berperan — hanya pool yang masih
   ter-index GT yang ter-harvest; yang mati hari-1 mungkin tak pernah kembali (bias optimis
