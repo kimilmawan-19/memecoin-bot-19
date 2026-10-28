@@ -18,6 +18,7 @@ const MINT = 'BS25eQTWCFzaqYGpeAuoDZaceS33zztBHLjKhQ1bpump';
 const MINT2 = '7SnjesJnJKzQWwNkLkUSPQfnzoxJ1A6XQn5wvp3mpump';
 const MINT3 = 'F7q6cGpDRHewRpbGJ5P6e5pd1KGhv9gMbEYMmHPEpump';
 const MINT4 = '2iZops5bYz9LR5gGNdHKQ5GR9uCrqAh4e4DXnXz1pump';
+const MINT5 = 'DmChEwBqmDKXZwatHJbRkgoDK8Bo6R9coJejNZomLpnH';
 const POOL = '6qFN7wzuR4W91gsbRQ3C7kgyqCTjAVfHn9dgdMYmRaYR';
 
 function mintData(mintAuthorityTag: 0 | 1, freezeTag: 0 | 1, decimals = 6): string {
@@ -57,6 +58,8 @@ test('mint layout decoding covers all four authority states', () => {
 test('mint facts line round-trips and rejects corruption', () => {
   const line = JSON.stringify(fact());
   assert.deepEqual(parseMintFactLine(line), fact());
+  assert.deepEqual(parseMintFactLine(JSON.stringify(fact({ liquidityError: true }))),
+    fact({ liquidityError: true }));
   assert.equal(parseMintFactLine('not json'), null);
   assert.equal(parseMintFactLine(JSON.stringify({ ...fact(), mint: 'bad!' })), null);
   // Impossible liquidity values poison the whole row: a corrupt line must
@@ -90,17 +93,20 @@ test('target selection honors recheck intervals and freezes out-of-window histor
     { mint: MINT, pool: POOL, occurredAtMs: nowMs - 2 * hour },      // no fact, in window -> pending
     { mint: MINT2, pool: POOL, occurredAtMs: nowMs - 3 * hour },     // fresh fact -> skipped
     { mint: MINT3, pool: POOL, occurredAtMs: nowMs - 5 * hour },     // stale fact, in window -> recheck
-    { mint: MINT4, pool: POOL, occurredAtMs: nowMs - 30 * day }      // outside window -> frozen
+    { mint: MINT4, pool: POOL, occurredAtMs: nowMs - 30 * day },     // outside window -> frozen
+    { mint: MINT5, pool: POOL, occurredAtMs: nowMs - 6 * hour }      // fresh BUT liquidityError -> retry
   ];
   const facts = new Map<string, MintFact>([
     [MINT2, fact({ mint: MINT2, fetchedAt: new Date(nowMs - hour).toISOString() })],
     [MINT3, fact({ mint: MINT3, fetchedAt: new Date(nowMs - 30 * hour).toISOString() })],
-    [MINT4, fact({ mint: MINT4, fetchedAt: new Date(nowMs - 30 * hour).toISOString() })]
+    [MINT4, fact({ mint: MINT4, fetchedAt: new Date(nowMs - 30 * hour).toISOString() })],
+    [MINT5, fact({ mint: MINT5, fetchedAt: new Date(nowMs - hour).toISOString(),
+      liquidityUsd: null, liquidityError: true })]
   ]);
   const pending = selectPendingTargets(events, facts, {
     nowMs, recheckMs: 24 * hour, windowMs: 14 * day, maxMints: 10
   });
-  assert.deepEqual(pending.map((t) => t.mint).sort(), [MINT, MINT3].sort());
+  assert.deepEqual(pending.map((t) => t.mint).sort(), [MINT, MINT3, MINT5].sort());
 });
 
 test('refresh writes one sidecar row per target with source labels', async () => {
@@ -135,6 +141,27 @@ test('refresh records a none-source row when both public surfaces miss', async (
   }, [{ mint: MINT, pool: POOL, occurredAtMs: 1 }]);
   assert.equal(written[0].source, 'none');
   assert.equal(written[0].mintAuthorityRevoked, null);
+});
+
+test('one failing pool fetch marks liquidityError and never aborts the run', async () => {
+  const written = await refreshMintFacts({
+    accounts: { async getMintAccounts(mints) { return mints.map(() => mintData(0, 0)); } },
+    pools: {
+      async fetchReserveUsd(pool) {
+        if (pool === POOL) throw new Error('GeckoTerminal request failed after retries');
+        return 42;
+      }
+    }
+  }, [
+    { mint: MINT, pool: POOL, occurredAtMs: 1 },
+    { mint: MINT2, pool: '8NhkT23EwAJDPvr8wb9nafqFJEp1MMi8X3GSd2zdK3qx', occurredAtMs: 2 }
+  ]);
+  assert.equal(written.length, 2);
+  assert.equal(written[0].liquidityError, true);
+  assert.equal(written[0].source, 'rpc');
+  assert.equal(written[0].mintAuthorityRevoked, true); // authority facts survived the GT failure
+  assert.equal(written[1].liquidityError, undefined);
+  assert.equal(written[1].liquidityUsd, 42);
 });
 
 test('riskFromFacts prefers fresh facts, event evidence otherwise, never guesses', () => {

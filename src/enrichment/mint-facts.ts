@@ -21,6 +21,11 @@ export type MintFact = Readonly<{
   mintAuthorityRevoked: boolean | null;
   freezeAuthorityRevoked: boolean | null;
   liquidityUsd: number | null;
+  // Set only when the liquidity fetch itself FAILED (transport/rate limit),
+  // as opposed to "the pool has no reserve data". A failed row becomes
+  // pending again even while fresh; a genuinely empty pool does not, so
+  // dead pools never crowd out new mints.
+  liquidityError?: boolean;
 }>;
 
 export const MINT_FACT_KEYS = ['v', 'mint', 'pool', 'fetchedAt', 'source',
@@ -39,7 +44,7 @@ export function parseMintFactLine(line: string): MintFact | null {
   let liquidityUsd: number | null = null;
   if (record.liquidityUsd !== undefined && record.liquidityUsd !== null) {
     // A present-but-impossible value (negative, non-finite, wrong type) is
-    // corruption, not "unknown" — reject the whole line instead of silently
+    // corruption, not "unknown" — reject the whole row instead of silently
     // degrading it.
     if (typeof record.liquidityUsd !== 'number' || !Number.isFinite(record.liquidityUsd) ||
         record.liquidityUsd < 0) return null;
@@ -53,7 +58,8 @@ export function parseMintFactLine(line: string): MintFact | null {
     source: typeof record.source === 'string' ? record.source : '',
     mintAuthorityRevoked: optionalBool(record.mintAuthorityRevoked),
     freezeAuthorityRevoked: optionalBool(record.freezeAuthorityRevoked),
-    liquidityUsd
+    liquidityUsd,
+    ...(record.liquidityError === true ? { liquidityError: true } : {})
   };
 }
 
@@ -134,7 +140,12 @@ export function selectPendingTargets(
       if (!inWindow) continue;
     } else {
       const fetchedMs = Date.parse(fact.fetchedAt);
-      if (!Number.isNaN(fetchedMs) && options.nowMs - fetchedMs < options.recheckMs) continue;
+      const fresh = !Number.isNaN(fetchedMs) && options.nowMs - fetchedMs < options.recheckMs;
+      // A fresh fact counts as done only if its liquidity fetch actually
+      // completed (success OR genuine no-data); a failed liquidity attempt is
+      // retried even while fresh. Out-of-window history stays frozen either
+      // way — old cohorts must never crowd the daily budget.
+      if (fresh && fact.liquidityError !== true) continue;
       if (!inWindow) continue;
     }
     pending.push(target);
@@ -185,7 +196,18 @@ export async function refreshMintFacts(
       const data = accountByMint.get(target.mint);
       return data === undefined || data === null ? null : decodeMintAuthorityState(data);
     })();
-    const liquidity = target.pool === null ? null : await deps.pools.fetchReserveUsd(target.pool);
+    // One failing pool call must never abort the daily run: the row records
+    // the failure and becomes pending again, everything else still gets its
+    // facts written.
+    let liquidity: number | null = null;
+    let liquidityError = false;
+    if (target.pool !== null) {
+      try {
+        liquidity = await deps.pools.fetchReserveUsd(target.pool);
+      } catch {
+        liquidityError = true;
+      }
+    }
     const fact: MintFact = {
       v: 1,
       mint: target.mint,
@@ -194,7 +216,8 @@ export async function refreshMintFacts(
       source: authority && liquidity !== null ? 'rpc+gt' : authority ? 'rpc' : liquidity !== null ? 'gt' : 'none',
       mintAuthorityRevoked: authority?.mintAuthorityRevoked ?? null,
       freezeAuthorityRevoked: authority?.freezeAuthorityRevoked ?? null,
-      liquidityUsd: liquidity
+      liquidityUsd: liquidity,
+      ...(liquidityError ? { liquidityError: true } : {})
     };
     written.push(fact);
     await log(fact);
