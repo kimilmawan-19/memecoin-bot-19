@@ -101,5 +101,9 @@ test('qa and eval argument parsing fail closed on invalid input', () => {
   assert.deepEqual(parseQaArgs([]).probeFailed, 0);
   assert.throws(() => parseEvalArgs(['--horizon', 'h99']), /Invalid eval horizon/);
   assert.throws(() => parseEvalArgs(['--net-cost-bps', '-5']), /Invalid net cost/);
+  assert.equal(parseEvalArgs([]).factsPath, '');
+  assert.equal(parseEvalArgs([]).factsMaxAgeHours, 48);
+  assert.throws(() => parseEvalArgs(['--facts-max-age-hours', '999']), /Invalid facts max age/);
   assert.equal(parseEvalArgs(['--horizon', 'd7', '--net-cost-bps', '0']).horizon, 'd7');
+  assert.equal(parseEvalArgs(['--facts-path', 'data/mint-facts.jsonl']).factsPath, 'data/mint-facts.jsonl');
 });

@@ -4,6 +4,7 @@ import {
   DEFAULT_COHORT_OPTIONS, buildCohortRows, featureCohort, labelCohort, type CohortRow
 } from '../src/backtest/cohorts.ts';
 import { BASELINE_RULES, evaluateCohorts } from '../src/backtest/evaluate.ts';
+import type { MintFact } from '../src/enrichment/mint-facts.ts';
 import type { BacktestCandidate, Candle } from '../src/backtest/candles.ts';
 
 const MINT = 'BS25eQTWCFzaqYGpeAuoDZaceS33zztBHLjKhQ1bpump';
@@ -94,7 +95,8 @@ test('buildCohortRows reads every pool through the injected source', async () =>
 function mk(overrides: {
   occurredAtMs?: number; entry?: boolean; h24?: number | null; resolved?: boolean;
   died?: boolean | null; revoked?: boolean | null;
-  entry2H24?: number | null; entry2Resolved?: boolean;
+  entry2H24?: number | null; entry2Resolved?: boolean; liquidityUsd?: number | null;
+  freezeRevoked?: boolean | null;
 }): CohortRow {
   return {
     mint: MINT, pool: POOL, sourceId: 'pumpfun',
@@ -121,7 +123,9 @@ function mk(overrides: {
       firstHourVolume: 10, nextSixHourVolume: 10, volumeDecayRatio: 1,
       first6hReturnPct: 5, coverage2to6h: null,
       mintAuthorityRevoked: overrides.revoked ?? null,
-      freezeAuthorityRevoked: null
+      freezeAuthorityRevoked: overrides.freezeRevoked ?? null,
+      liquidityUsd: overrides.liquidityUsd ?? null,
+      factSource: null
     }
   };
 }
@@ -213,4 +217,53 @@ test('sixHours rules resolve on lagged labels only, never on occurrence returns'
   assert.equal(report.rules[1].entryMode, 'sixHours');
   assert.equal(report.rules[1].resolved, 1);
   assert.equal(report.rules[1].grossExpectancyPct, -5);
+});
+
+test('buildCohortRows joins the mint-facts sidecar: fresh facts fill authorities and liquidity', async () => {
+  const series = syntheticSeries();
+  const nowMs = Date.parse('2026-10-28T12:00:00.000Z');
+  const MINTX = '7SnjesJnJKzQWwNkLkUSPQfnzoxJ1A6XQn5wvp3mpump';
+  const fresh: MintFact = {
+    v: 1, mint: MINT, pool: POOL, source: 'rpc+gt',
+    fetchedAt: new Date(nowMs - 3_600_000).toISOString(),
+    mintAuthorityRevoked: true, freezeAuthorityRevoked: true, liquidityUsd: 2_500
+  };
+  const rows = await buildCohortRows(
+    [candidate(), { mint: MINTX, pool: POOL, sourceId: 'pumpfun', kind: 'PUMPSWAP_MIGRATED', occurredAtMs: OCCURRED }],
+    { async candles() { return series; } },
+    DEFAULT_COHORT_OPTIONS,
+    { map: new Map<string, MintFact>([[MINT, fresh]]), nowMs, maxAgeMs: 48 * 3_600_000 }
+  );
+  assert.equal(rows[0].features.mintAuthorityRevoked, true);
+  assert.equal(rows[0].features.freezeAuthorityRevoked, true);
+  assert.equal(rows[0].features.liquidityUsd, 2_500);
+  assert.equal(rows[0].features.factSource, 'rpc+gt');
+  assert.equal(rows[1].features.mintAuthorityRevoked, null);
+  assert.equal(rows[1].features.liquidityUsd, null);
+  assert.equal(rows[1].features.factSource, null);
+
+  // A stale snapshot never leaks into the cohort: authorities and liquidity
+  // fall back to the (absent) event evidence, i.e. UNKNOWN.
+  const staleRows = await buildCohortRows([candidate()], { async candles() { return series; } },
+    DEFAULT_COHORT_OPTIONS, {
+      map: new Map<string, MintFact>([[MINT, { ...fresh, fetchedAt: new Date(nowMs - 100 * 3_600_000).toISOString() }]]),
+      nowMs, maxAgeMs: 48 * 3_600_000
+    });
+  assert.equal(staleRows[0].features.mintAuthorityRevoked, null);
+  assert.equal(staleRows[0].features.liquidityUsd, null);
+});
+
+test('liquidity baseline rules filter cohorts on sidecar facts only', () => {
+  const rows = [
+    mk({ h24: 10, resolved: true, liquidityUsd: 2_500, revoked: true, freezeRevoked: true }),
+    mk({ h24: -30, resolved: true, liquidityUsd: 10 }),
+    mk({ h24: 20, resolved: true })
+  ];
+  const rules = BASELINE_RULES.filter((rule) =>
+    rule.name === 'enter-all' || rule.name === 'liquidity-ge-1k' || rule.name === 'revoked-and-liquid');
+  const report = evaluateCohorts(rows, rules, 'h24');
+  assert.equal(report.rules[0].entered, 3);
+  assert.equal(report.rules[1].entered, 1); // only the 2.5k pool
+  assert.equal(report.rules[1].grossExpectancyPct, 10);
+  assert.equal(report.rules[2].entered, 1); // revoked AND liquid
 });

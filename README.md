@@ -126,11 +126,12 @@ node src/harvest-candles.ts --journal-path data\discovered-events.jsonl --candle
 node src/harvest-candles.ts --journal-path data\discovered-events.jsonl --candles-dir data\candles              # harvest nyata (publik)
 node src/run-backtest.ts    --journal-path data\discovered-events.jsonl --candles-dir data\candles --grid      # bandingkan 8 exit policy
 node src/model-eval.ts      --journal-path data\discovered-events.jsonl --candles-dir data\candles --horizon h24  # evaluasi baseline label-based
+node src/model-eval.ts      --journal-path data\discovered-events.jsonl --candles-dir data\candles --horizon h24 --facts-path data\mint-facts.jsonl  # sama, + join sidecar P4′ (otoritas & likuiditas nyata ke features)
 node src/qa-report.ts       --journal-path data\discovered-events.jsonl --candles-dir data\candles              # laporan kualitas korpus (offline; --probe-failed N untuk diagnosis GT publik)
 node src/refresh-facts.ts   --journal-path data\discovered-events.jsonl --facts-path data\mint-facts.jsonl     # P4′: sisi publik — otoritas mint (RPC publik) + likuiditas (GT); TIDAK menyentuh Helius
 ```
 
-atau wrapper terjadwal `./scripts/run-harvest.ps1` / `./scripts/run-refresh-facts.ps1`. Suite penuh `node --test tests/*.test.ts` (214 tes, semuanya offline termasuk provider/gecko/store palsu dengan jam virtual) dan `pnpm typecheck` hijau pada commit terkini. **Peringatan interpretasi**: hasil grid minggu pertama belum bermakna statistik — sebagian kandidat `NO_DATA` (pool muda sengaja belum di-cache) dan `DATA_END` (posisi belum selesai saat cache berhenti); baca `analytics.resolvedTrades` dahulu sebelum menyimpulkan apa pun.
+atau wrapper terjadwal `./scripts/run-harvest.ps1` / `./scripts/run-refresh-facts.ps1`. Suite penuh `node --test tests/*.test.ts` (217 tes, semuanya offline termasuk provider/gecko/store palsu dengan jam virtual) dan `pnpm typecheck` hijau pada commit terkini. **Peringatan interpretasi**: hasil grid minggu pertama belum bermakna statistik — sebagian kandidat `NO_DATA` (pool muda sengaja belum di-cache) dan `DATA_END` (posisi belum selesai saat cache berhenti); baca `analytics.resolvedTrades` dahulu sebelum menyimpulkan apa pun.
 
 ## Yang harus dikerjakan ke depan
 

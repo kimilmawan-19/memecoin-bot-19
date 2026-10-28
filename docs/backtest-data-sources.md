@@ -100,5 +100,4 @@ run pertama 23 Okt pada 384 pool):
   punya bar saat ada trade (realita), tapi survivorship juga berperan — hanya pool yang masih
   ter-index GT yang ter-harvest; yang mati hari-1 mungkin tak pernah kembali (bias optimis
   pada ekor metrik).
-- `enter-all` h24 (n=206, expectancy -37%, median -73%) adalah baseline honest pertama; semua
-  aturan lain harus dinilai vs baseline ini dengan n dan resolved yang dilaporkan.
+- **Sidecar-join point-in-time (28 Okt, terbukti empiris):** `model-eval --facts-path` mengisi features dari snapshot fakta yang diambil HARI INI, sedangkan event kohort bisa berumur berhari-hari. Run pertama membuktikannya: `liquidity-ge-1k` (n=193) median h24 **-95,9%**, winsor -60,8% — "pool likuid hari ini" justru cohort terlama yang di-fetch duluan (oktan 21 yang sudah 7 hari membusuk tapi masih punya sisa likuiditas). Baca aturan fakta-sidecar sebagai statistik deskriptif kohort; JANGAN pakai sebagai filter entry-time sampai ada fact time-series. otoritas revoked bersifat permanen (aman dari efek ini); likuiditas tidak.

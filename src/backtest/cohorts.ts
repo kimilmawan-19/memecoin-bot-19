@@ -1,6 +1,7 @@
 // P1: cohort labels and features derived from cached candles. Pure and
 // offline — every function takes plain data, no network, no clock.
 import type { BacktestCandidate, Candle } from './candles.ts';
+import { riskFromFacts, type MintFact } from '../enrichment/mint-facts.ts';
 
 export type HorizonKey = 'h24' | 'h48' | 'd7';
 export type LaggedHorizonKey = 'h24' | 'h48';
@@ -56,6 +57,10 @@ export type CohortFeatures = Readonly<{
   coverage2to6h: number | null;
   mintAuthorityRevoked: boolean | null;
   freezeAuthorityRevoked: boolean | null;
+  // P4′: liquidity from the public mint-facts sidecar (point-in-time at
+  // fetchedAt; see backtest-data-sources caveats). Null = unknown.
+  liquidityUsd: number | null;
+  factSource: string | null;
 }>;
 
 export type CohortRow = Readonly<{
@@ -245,9 +250,22 @@ export function featureCohort(candidate: BacktestCandidate, candles: readonly Ca
       : null,
     coverage2to6h: enough6h && windowSlots > 0 ? windowLive / windowSlots : null,
     mintAuthorityRevoked: candidate.mintAuthorityRevoked ?? null,
-    freezeAuthorityRevoked: candidate.freezeAuthorityRevoked ?? null
+    freezeAuthorityRevoked: candidate.freezeAuthorityRevoked ?? null,
+    liquidityUsd: null,
+    factSource: null
   };
 }
+
+// Sidecar join (P4′ -> backtest): fresh public facts override/complete the
+// authority features and supply the only liquidity number the cohort has.
+// Semantics are shared with the live stream gate via riskFromFacts — stale or
+// missing facts keep UNKNOWN, never a guess. Liquidity is POINT-IN-TIME at
+// fetchedAt (see docs/backtest-data-sources.md caveats).
+export type SidecarFacts = Readonly<{
+  map: ReadonlyMap<string, MintFact>;
+  nowMs: number;
+  maxAgeMs: number;
+}>;
 
 export interface CandleSource {
   candles(pool: string): Promise<readonly Candle[]>;
@@ -256,7 +274,8 @@ export interface CandleSource {
 export async function buildCohortRows(
   candidates: readonly BacktestCandidate[],
   source: CandleSource,
-  options: CohortOptions = DEFAULT_COHORT_OPTIONS
+  options: CohortOptions = DEFAULT_COHORT_OPTIONS,
+  facts?: SidecarFacts
 ): Promise<CohortRow[]> {
   const rows: CohortRow[] = [];
   for (const candidate of candidates) {
@@ -267,13 +286,32 @@ export async function buildCohortRows(
       series = [];
     }
     const label = labelCohort(candidate, series, options);
+    let features = featureCohort(candidate, series, label, options);
+    if (facts) {
+      const enriched = riskFromFacts(
+        facts.map.get(candidate.mint),
+        {
+          mintAuthorityRevoked: candidate.mintAuthorityRevoked,
+          freezeAuthorityRevoked: candidate.freezeAuthorityRevoked
+        },
+        facts.nowMs,
+        facts.maxAgeMs
+      );
+      features = {
+        ...features,
+        mintAuthorityRevoked: enriched.mintAuthorityRevoked,
+        freezeAuthorityRevoked: enriched.freezeAuthorityRevoked,
+        liquidityUsd: enriched.liquidityUsd,
+        factSource: enriched.factSource
+      };
+    }
     rows.push({
       mint: candidate.mint,
       pool: candidate.pool,
       sourceId: candidate.sourceId,
       occurredAtMs: candidate.occurredAtMs,
       label,
-      features: featureCohort(candidate, series, label, options)
+      features
     });
   }
   return rows;

@@ -197,6 +197,20 @@ export const BASELINE_RULES: readonly EvalRule[] = [
     entryMode: 'sixHours'
   },
   {
+    // P4′ sidecar join. Liquidity is a POINT-IN-TIME snapshot at fetchedAt,
+    // not the value at graduation — 'occurrence' here is honest only because
+    // a revoked authority is permanent; treat liquidity filters as a
+    // structural pool-quality proxy, not an entry-moment fact.
+    name: 'liquidity-ge-1k',
+    predicate: (row) => row.features.liquidityUsd !== null && row.features.liquidityUsd >= 1_000
+  },
+  {
+    name: 'revoked-and-liquid',
+    predicate: (row) => row.features.mintAuthorityRevoked === true &&
+      row.features.freezeAuthorityRevoked === true &&
+      row.features.liquidityUsd !== null && row.features.liquidityUsd >= 1_000
+  },
+  {
     name: 'green-and-dense',
     predicate: (row) =>
       row.features.first6hReturnPct !== null && row.features.first6hReturnPct > 0 &&
