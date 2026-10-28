@@ -113,6 +113,38 @@ export class GeckoTerminalClient {
     }
   }
 
+  // P4′: pool details endpoint — reserve_in_usd only. Same pacing/retry
+  // discipline as candles; 404 means "not indexed" and is not an error.
+  async fetchPoolInfo(pool: string): Promise<PoolInfo> {
+    const url = this.buildPoolInfoUrl(pool);
+    for (let attempt = 0; ; attempt++) {
+      await this.pace();
+      let status = 0;
+      let payload: unknown;
+      try {
+        const response = await this.fetcher(url);
+        status = response.status;
+        if (status === 404) return { reserveInUsd: null, delisted: null };
+        if (status === 200) payload = await response.json();
+      } catch {
+        status = 0;
+      }
+      if (status === 200) return parsePoolInfoPayload(payload);
+      const retryable = status === 0 || status === 429 || status >= 500;
+      if (!retryable || attempt >= this.maxRetries) {
+        throw new Error('GeckoTerminal request failed after retries');
+      }
+      await this.sleep(Math.min(2_000 * 2 ** attempt, 60_000));
+    }
+  }
+
+  buildPoolInfoUrl(pool: string): string {
+    if (!validSolanaAddress(pool) || !GECKO_PATH_SEGMENT.test(pool)) {
+      throw new Error('Invalid pool address');
+    }
+    return `${GECKO_BASE_URL}/networks/solana/pools/${encodeURIComponent(pool)}`;
+  }
+
   buildUrl(pool: string, timeframe: Timeframe, aggregate: number, query: OhlcvQuery): string {
     if (!validSolanaAddress(pool) || !GECKO_PATH_SEGMENT.test(pool)) {
       throw new Error('Invalid pool address');
@@ -144,6 +176,22 @@ export class GeckoTerminalClient {
     if (allowed > now) await this.sleep(allowed - now);
     this.nextAllowedAt = allowed + this.intervalMsValue;
   }
+}
+
+export type PoolInfo = Readonly<{ reserveInUsd: number | null; delisted: boolean | null }>;
+
+export function parsePoolInfoPayload(payload: unknown): PoolInfo {
+  const root = payload as Record<string, unknown> | null;
+  const data = root?.data as Record<string, unknown> | undefined;
+  const attributes = data?.attributes as Record<string, unknown> | undefined;
+  if (!attributes) return { reserveInUsd: null, delisted: null };
+  const rawReserve = attributes.reserve_in_usd;
+  const reserve = typeof rawReserve === 'number' ? rawReserve
+    : typeof rawReserve === 'string' ? Number(rawReserve) : Number.NaN;
+  return {
+    reserveInUsd: Number.isFinite(reserve) && reserve >= 0 ? reserve : null,
+    delisted: typeof attributes.is_pool_delist === 'boolean' ? attributes.is_pool_delist : null
+  };
 }
 
 // GeckoTerminal rows are [unix_seconds, open, high, low, close, volume]. The

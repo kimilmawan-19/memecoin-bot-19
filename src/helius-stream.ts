@@ -1,6 +1,8 @@
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
+import { stat } from 'node:fs/promises';
 import { runCycle } from './cycle.ts';
+import { loadMintFacts, MINT_FACTS_FILENAME, riskFromFacts, type MintFact } from './enrichment/mint-facts.ts';
 import {
   readDiscoveryCheckpoint, withDiscoveryCursorLock, writeDiscoveryCheckpointV3,
   type DiscoveryCheckpointV3
@@ -34,6 +36,9 @@ type Arguments = Readonly<{
   keepaliveSeconds: number;
   maxReconnectAttempts: number;
   backupConnections: number;
+  factsPath: string | null;
+  factsMaxAgeHours: number;
+  minLiquidityUsd: number;
 }>;
 
 let failureStage = 'starting';
@@ -101,6 +106,32 @@ async function main(): Promise<void> {
     failureStage = 'opening local event journal';
     const journal = await openEventJournal(
       args.journalPath ?? join(dirname(statePath), 'discovered-events.jsonl'));
+    // P4′ sidecar: facts written by scripts/run-refresh-facts.ps1 (public
+    // RPC + GeckoTerminal only). Reloaded lazily at most once a minute when
+    // the file's mtime changes; fresh facts (< maxAge) override event-level
+    // authority evidence, stale/missing facts keep the gate UNKNOWN.
+    failureStage = 'loading mint facts';
+    const factsPath = args.factsPath ?? join(dirname(statePath), MINT_FACTS_FILENAME);
+    let facts = await loadMintFacts(factsPath);
+    let factsMtimeMs = Number.NaN;
+    let factsCheckedAtMs = 0;
+    const factsByMint = (): ReadonlyMap<string, MintFact> => facts;
+    const maybeReloadFacts = async (): Promise<void> => {
+      const nowMs = Date.now();
+      if (nowMs - factsCheckedAtMs < 60_000) return;
+      factsCheckedAtMs = nowMs;
+      try {
+        const info = await stat(factsPath);
+        if (info.mtimeMs !== factsMtimeMs) {
+          factsMtimeMs = info.mtimeMs;
+          facts = await loadMintFacts(factsPath);
+        }
+      } catch {
+        // Transient stat/read failure keeps the previous facts; freshness is
+        // enforced by fetchedAt regardless, so stale data can never pass.
+        factsMtimeMs = Number.NaN;
+      }
+    };
     failureStage = 'starting Parsed Streams session';
     session = new DiscoveryStreamSession(streams, {
       checkpoint: previous,
@@ -139,6 +170,7 @@ async function main(): Promise<void> {
       onBatch: async (batch, context) => {
         const now = new Date();
         const journalLogged = await journal.append(batch.events, now.toISOString());
+        await maybeReloadFacts();
         const authorityFacts = new Map<string, Readonly<{
           mintAuthorityRevoked?: boolean; freezeAuthorityRevoked?: boolean;
         }>>();
@@ -147,20 +179,27 @@ async function main(): Promise<void> {
           const prior = authorityFacts.get(event.mint);
           authorityFacts.set(event.mint, prior ? { ...prior, ...event.authorities } : event.authorities);
         }
+        const factsByMintMap = factsByMint();
+        const maxAgeMs = args.factsMaxAgeHours * 3_600_000;
         const candidates = batch.candidates.map((candidate) => {
-          const facts = authorityFacts.get(candidate.mint);
+          const enriched = riskFromFacts(
+            factsByMintMap.get(candidate.mint),
+            authorityFacts.get(candidate.mint) ?? {},
+            now.getTime(),
+            maxAgeMs
+          );
           return {
             mint: candidate.mint,
             observedAt: now.toISOString(),
             source: 'solana' as const,
             risk: {
-              mintAuthorityRevoked: facts?.mintAuthorityRevoked ?? null,
-              freezeAuthorityRevoked: facts?.freezeAuthorityRevoked ?? null,
-              liquidityUsd: null
+              mintAuthorityRevoked: enriched.mintAuthorityRevoked,
+              freezeAuthorityRevoked: enriched.freezeAuthorityRevoked,
+              liquidityUsd: enriched.liquidityUsd
             }
           };
         });
-        const decisions = runCycle(candidates, now);
+        const decisions = runCycle(candidates, now, { minLiquidityUsd: args.minLiquidityUsd });
         const sample = decisions.slice(0, 100).map((decision) => ({
           mint: decision.mint,
           gate: decision.gate.status,
@@ -264,6 +303,9 @@ function parseArguments(argv: readonly string[]): Arguments {
   let keepaliveSeconds = 240;
   let maxReconnectAttempts = 10;
   let backupConnections = 1;
+  let factsPath: string | null = null;
+  let factsMaxAgeHours = 48;
+  let minLiquidityUsd = 1_000;
   for (let index = 0; index < argv.length; index++) {
     const argument = argv[index];
     if (argument === '--max-gap-slots') {
@@ -302,6 +344,12 @@ function parseArguments(argv: readonly string[]): Arguments {
       maxReconnectAttempts = parseInteger(argv[++index], '--max-reconnect-attempts');
     } else if (argument === '--backup-connections') {
       backupConnections = parseInteger(argv[++index], '--backup-connections');
+    } else if (argument === '--facts-path') {
+      factsPath = parsePath(argv[++index], '--facts-path');
+    } else if (argument === '--facts-max-age-hours') {
+      factsMaxAgeHours = parseInteger(argv[++index], '--facts-max-age-hours');
+    } else if (argument === '--min-liquidity-usd') {
+      minLiquidityUsd = parseInteger(argv[++index], '--min-liquidity-usd');
     } else {
       throw new Error('Invalid stream command arguments');
     }
@@ -319,7 +367,9 @@ function parseArguments(argv: readonly string[]): Arguments {
       statusIntervalSeconds < 15 || statusIntervalSeconds > 7_200 ||
       (keepaliveSeconds !== 0 && (keepaliveSeconds < 60 || keepaliveSeconds > 600)) ||
       maxReconnectAttempts < 1 || maxReconnectAttempts > 50 ||
-      backupConnections < 0 || backupConnections > 1) {
+      backupConnections < 0 || backupConnections > 1 ||
+      factsMaxAgeHours < 1 || factsMaxAgeHours > 168 ||
+      minLiquidityUsd > 100_000_000) {
     throw new Error('Invalid stream command arguments');
   }
   return {
@@ -327,7 +377,7 @@ function parseArguments(argv: readonly string[]): Arguments {
     auditIntervalMinutes, auditSlots, auditLagSlots, auditMaxCredits,
     statePath, scope, dailyCreditCap, maxRuntimeMinutes, maxConsecutiveDiscards,
     statusIntervalSeconds, journalPath, keepaliveSeconds, maxReconnectAttempts,
-    backupConnections
+    backupConnections, factsPath, factsMaxAgeHours, minLiquidityUsd
   };
 }
 

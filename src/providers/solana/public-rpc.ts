@@ -20,9 +20,11 @@ export type PublicRpcOptions = Readonly<{
 
 const HEAVY_METHODS = new Set(['getTransaction', 'getSignaturesForAddress']);
 // This client is a scan tool, not a generic RPC proxy: only the read methods
-// the gap reconciler and the probe need are reachable.
+// the gap reconciler, the probe, and the public mint-facts refresher need are
+// reachable. getMultipleAccounts is a batched pure-read used by P4′.
 const ALLOWED_METHODS = new Set([
-  'getHealth', 'getSlot', 'getTransaction', 'getSignaturesForAddress'
+  'getHealth', 'getSlot', 'getTransaction', 'getSignaturesForAddress',
+  'getMultipleAccounts'
 ]);
 
 const defaultFetcher: JsonRpcFetcher = async (url, body) => {
