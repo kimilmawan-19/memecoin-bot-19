@@ -154,8 +154,8 @@ test('unrelated or foreign-mint token instructions attach no authority facts', (
 test('jsonParsed initializeMint2 (production encoding) attaches birth facts', () => {
   const createOn = ix(PUMP_PROGRAM, [24, 30, 200, 40, 5, 28, 7, 119], accounts(1, { 0: MINT2 }));
   const init = {
-    program: 'spl-token', programId: TOKEN, accounts: [MINT2, POOL],
-    parsed: { type: 'initializeMint2', info: { decimals: 6, mintAuthority: PUMP_PROGRAM, freezeAuthority: null } }
+    program: 'spl-token', programId: TOKEN, accounts: [],
+    parsed: { type: 'initializeMint2', info: { decimals: 6, mint: MINT2, mintAuthority: PUMP_PROGRAM } }
   };
   const events = parseDiscoveryTransaction(
     tx('sigP', 46, [createOn], [{ index: 0, instructions: [init] }]), 'sigP');
@@ -167,17 +167,35 @@ test('jsonParsed setAuthority revocations attach revoked facts, transfers attach
   const migrateOn = ix(PUMP_PROGRAM, [155, 234, 231, 146, 236, 158, 162, 30],
     accounts(10, { 2: MINT2, 8: PUMPSWAP_PROGRAM, 9: POOL }));
   const revokeMint = {
-    program: 'spl-token', programId: TOKEN, accounts: [MINT2, POOL],
-    parsed: { type: 'setAuthority', info: { authorityType: 'MintTokens', newAuthority: null } }
+    program: 'spl-token', programId: TOKEN, accounts: [],
+    parsed: { type: 'setAuthority', info: { mint: MINT2, authorityType: 'MintTokens', newAuthority: null } }
   };
   const transferFreeze = {
-    program: 'spl-token', programId: TOKEN, accounts: [MINT2, POOL],
-    parsed: { type: 'setAuthority', info: { authorityType: 'FreezeTokens', newAuthority: PUMP_PROGRAM } }
+    program: 'spl-token', programId: TOKEN, accounts: [],
+    parsed: { type: 'setAuthority', info: { mint: MINT2, authorityType: 'FreezeTokens', newAuthority: PUMP_PROGRAM } }
   };
   const events = parseDiscoveryTransaction(tx('sigQ', 47, [migrateOn], [{
     index: 0, instructions: [revokeMint, transferFreeze]
   }]), 'sigQ');
   assert.deepEqual(events[0].authorities, { mintAuthorityRevoked: true, freezeAuthorityRevoked: false });
+});
+
+test('real pump.fun migrate shape (LP mint init only, no token-mint authority ops) attaches no facts', () => {
+  // Verified 28 Okt against a live getTransaction: the ONLY initializeMint2
+  // in a pump.fun migrate tx targets the pool's LP mint (parsed.info.mint =
+  // pool), never the token mint, and there is no SetAuthority on the token
+  // mint at all. The scanner must key strictly on parsed.info.mint matching
+  // the event mint and attach NOTHING rather than borrow the LP mint state.
+  const migrateOn = ix(PUMP_PROGRAM, [155, 234, 231, 146, 236, 158, 162, 30],
+    accounts(10, { 2: MINT2, 8: PUMPSWAP_PROGRAM, 9: POOL }));
+  const lpMintInit = {
+    program: 'spl-token', programId: TOKEN, accounts: [],
+    parsed: { type: 'initializeMint2', info: { decimals: 9, mint: POOL, mintAuthority: PUMPSWAP_PROGRAM } }
+  };
+  const events = parseDiscoveryTransaction(tx('sigR', 48, [migrateOn], [{
+    index: 0, instructions: [lpMintInit]
+  }]), 'sigR');
+  assert.equal(events[0].authorities, undefined);
 });
 
 test('candidate index deduplicates, preserves provenance and accepts migration before creation', () => {

@@ -135,39 +135,48 @@ function authorityStates(message: Record<string, unknown>, meta: Record<string, 
   const apply = (raw: unknown): void => {
     const ix = record(raw);
     if (!ix || ix.programId !== TOKEN_PROGRAM) return;
-    const mint = account(ix.accounts, 0);
-    if (!mint) return;
-    const state = states.get(mint) ?? {};
-    // jsonParsed encoding (used by both getTransaction and
-    // getTransactionsForAddress): registered programs like SPL Token return
-    // {parsed:{type,info}} and NO base58 data — the only shape seen in
-    // production. The byte path below stays supported for plain json.
+    // jsonParsed encoding (both getTransaction and getTransactionsForAddress
+    // use it): SPL Token instructions come back as {parsed:{type,info}} with
+    // NO base58 data AND NO ix.accounts — the target mint lives inside
+    // parsed.info (verified against a real pump.fun migrate transaction).
+    // The plain-json byte path below stays supported defensively.
     const parsed = record(ix.parsed);
     if (parsed && typeof parsed.type === 'string') {
       const info = record(parsed.info);
+      if (!info) return;
+      let target: string | null = null;
+      for (const key of ['mint', 'account']) {
+        const value = info[key];
+        if (typeof value === 'string' && validSolanaAddress(value)) { target = value; break; }
+      }
+      if (!target) return;
       const type = parsed.type.toLowerCase().replace(/[_\s]/g, '');
-      if (info && (type === 'initializemint' || type === 'initializemint2')) {
+      const state = states.get(target) ?? {};
+      if (type === 'initializemint' || type === 'initializemint2') {
         const ma = info.mintAuthority;
         if (typeof ma === 'string') state.mintAuthorityRevoked = ma === ZERO_PUBKEY;
         const fa = info.freezeAuthority;
-        if (fa === null) state.freezeAuthorityRevoked = true;
+        if (fa === undefined || fa === null) state.freezeAuthorityRevoked = true;
         else if (typeof fa === 'string') state.freezeAuthorityRevoked = fa === ZERO_PUBKEY;
-        states.set(mint, state);
+        states.set(target, state);
         return;
       }
-      if (info && type === 'setauthority') {
+      if (type === 'setauthority') {
         const authorityType = String(info.authorityType ?? '').toLowerCase();
         const na = info.newAuthority;
         const revoked = na === null || na === undefined ||
           (typeof na === 'string' && na === ZERO_PUBKEY);
         if (authorityType === 'minttokens') state.mintAuthorityRevoked = revoked;
         else if (authorityType === 'freezetokens') state.freezeAuthorityRevoked = revoked;
-        states.set(mint, state);
-        return;
+        states.set(target, state);
       }
+      return;
     }
+    const mint = account(ix.accounts, 0);
+    if (!mint) return;
     const bytes = bytesFromBase58(ix.data);
     if (!bytes) return;
+    const state = states.get(mint) ?? {};
     if ((bytes[0] === 0 || bytes[0] === 20) && bytes.length >= 34) {
       state.mintAuthorityRevoked = isZeroRun(bytes, 2, 32);
       if (bytes.length >= 35 && bytes[34] === 0) state.freezeAuthorityRevoked = true;
