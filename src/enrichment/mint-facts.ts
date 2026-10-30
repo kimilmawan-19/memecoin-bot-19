@@ -75,7 +75,23 @@ export async function loadMintFacts(path: string): Promise<ReadonlyMap<string, M
   for (const line of text.split('\n')) {
     if (line.trim().length === 0) continue;
     const fact = parseMintFactLine(line);
-    if (fact) facts.set(fact.mint, fact);
+    if (!fact) continue;
+    const prior = facts.get(fact.mint);
+    if (!prior) {
+      facts.set(fact.mint, fact);
+      continue;
+    }
+    // Carry-forward merge: a LATER degraded fetch (429/outage) must never
+    // destroy facts an EARLIER successful fetch proved. Each field keeps its
+    // newest non-null value; fetchedAt/liquidityError reflect the latest
+    // attempt so staleness and retry selection stay honest.
+    facts.set(fact.mint, {
+      ...fact,
+      pool: fact.pool ?? prior.pool,
+      mintAuthorityRevoked: fact.mintAuthorityRevoked ?? prior.mintAuthorityRevoked,
+      freezeAuthorityRevoked: fact.freezeAuthorityRevoked ?? prior.freezeAuthorityRevoked,
+      liquidityUsd: fact.liquidityUsd ?? prior.liquidityUsd
+    });
   }
   return facts;
 }

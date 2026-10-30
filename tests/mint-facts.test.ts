@@ -85,6 +85,29 @@ test('loadMintFacts keeps the newest row per mint and survives a missing file', 
   }
 });
 
+test('loadMintFacts carries good fields forward through a later degraded fetch', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'mint-facts-'));
+  try {
+    const path = join(dir, 'mint-facts.jsonl');
+    const good = fact({ fetchedAt: '2026-10-28T00:00:00.000Z',
+      mintAuthorityRevoked: true, freezeAuthorityRevoked: true, liquidityUsd: 1988.36 });
+    // Oct 30 daily run: BOTH public surfaces 429'd — must not erase history.
+    const degraded = fact({ fetchedAt: '2026-10-30T01:38:00.000Z', source: 'none',
+      mintAuthorityRevoked: null, freezeAuthorityRevoked: null, liquidityUsd: null,
+      liquidityError: true });
+    await writeFile(path, `${JSON.stringify(good)}\n${JSON.stringify(degraded)}\n`, 'utf8');
+    const merged = (await loadMintFacts(path)).get(MINT);
+    assert.ok(merged);
+    assert.equal(merged.mintAuthorityRevoked, true);
+    assert.equal(merged.freezeAuthorityRevoked, true);
+    assert.equal(merged.liquidityUsd, 1988.36);
+    assert.equal(merged.fetchedAt, degraded.fetchedAt); // latest attempt still visible
+    assert.equal(merged.liquidityError, true); // and it keeps retrying
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test('target selection honors recheck intervals and freezes out-of-window history', () => {
   const nowMs = Date.parse('2026-10-28T12:00:00.000Z');
   const hour = 3_600_000;
