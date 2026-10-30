@@ -64,36 +64,60 @@ export function parseMintFactLine(line: string): MintFact | null {
 }
 
 export async function loadMintFacts(path: string): Promise<ReadonlyMap<string, MintFact>> {
-  const facts = new Map<string, MintFact>();
+  const history = await loadMintFactHistory(path);
+  const merged = new Map<string, MintFact>();
+  for (const [, rows] of history) {
+    let acc: MintFact | null = null;
+    for (const row of rows) {
+      acc = acc === null ? row : {
+        ...row,
+        pool: row.pool ?? acc.pool,
+        mintAuthorityRevoked: row.mintAuthorityRevoked ?? acc.mintAuthorityRevoked,
+        freezeAuthorityRevoked: row.freezeAuthorityRevoked ?? acc.freezeAuthorityRevoked,
+        liquidityUsd: row.liquidityUsd ?? acc.liquidityUsd
+      };
+    }
+    if (acc) merged.set(acc.mint, acc);
+  }
+  return merged;
+}
+
+// The sidecar is append-only and the daily task re-fetches every in-window
+// mint every 24h — so the file already holds a TIME SERIES per mint. This is
+// the raw history, needed by the 'nearest' replay selection.
+export async function loadMintFactHistory(path: string): Promise<ReadonlyMap<string, readonly MintFact[]>> {
+  const history = new Map<string, MintFact[]>();
   let text: string;
   try {
     text = await readFile(path, 'utf8');
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return facts;
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return history;
     throw error;
   }
   for (const line of text.split('\n')) {
     if (line.trim().length === 0) continue;
     const fact = parseMintFactLine(line);
     if (!fact) continue;
-    const prior = facts.get(fact.mint);
-    if (!prior) {
-      facts.set(fact.mint, fact);
-      continue;
-    }
-    // Carry-forward merge: a LATER degraded fetch (429/outage) must never
-    // destroy facts an EARLIER successful fetch proved. Each field keeps its
-    // newest non-null value; fetchedAt/liquidityError reflect the latest
-    // attempt so staleness and retry selection stay honest.
-    facts.set(fact.mint, {
-      ...fact,
-      pool: fact.pool ?? prior.pool,
-      mintAuthorityRevoked: fact.mintAuthorityRevoked ?? prior.mintAuthorityRevoked,
-      freezeAuthorityRevoked: fact.freezeAuthorityRevoked ?? prior.freezeAuthorityRevoked,
-      liquidityUsd: fact.liquidityUsd ?? prior.liquidityUsd
-    });
+    const rows = history.get(fact.mint) ?? [];
+    rows.push(fact);
+    history.set(fact.mint, rows);
   }
-  return facts;
+  for (const rows of history.values()) rows.sort((a, b) => Date.parse(a.fetchedAt) - Date.parse(b.fetchedAt));
+  return history;
+}
+
+// Nearest-to-decision snapshot within maxSkewMs; null when no row is close
+// enough — old cohorts genuinely lack entry-time data and must read as
+// UNKNOWN, not as a week-later survivorship-biased snapshot.
+export function nearestFact(
+  rows: readonly MintFact[] | undefined, decisionTimeMs: number, maxSkewMs: number
+): Readonly<{ fact: MintFact; skewMs: number }> | null {
+  let best: Readonly<{ fact: MintFact; skewMs: number }> | null = null;
+  for (const row of rows ?? []) {
+    const skew = Math.abs(Date.parse(row.fetchedAt) - decisionTimeMs);
+    if (skew <= maxSkewMs && (best === null || skew < best.skewMs)) best = { fact: row, skewMs: skew };
+  }
+  return best;
 }
 
 // SPL Token Mint layout (82 bytes):
@@ -167,7 +191,15 @@ export function selectPendingTargets(
     pending.push(target);
   }
   pending.sort((a, b) => a.occurredAtMs - b.occurredAtMs || (a.mint < b.mint ? -1 : 1));
-  return pending.slice(0, options.maxMints);
+  // Budget priority: entry-adjacent cohorts (<=4 days) are fetched newest-
+  // first so the 'nearest' replay keeps getting same/next-day snapshots;
+  // older backlog drains oldest-first with whatever budget remains (retro
+  // facts are still valuable for 'latest'-mode authority statistics).
+  const URGENT_MS = 4 * 86_400_000;
+  const urgent = pending.filter((t) => options.nowMs - t.occurredAtMs <= URGENT_MS)
+    .sort((a, b) => b.occurredAtMs - a.occurredAtMs || (a.mint < b.mint ? -1 : 1));
+  const backlog = pending.filter((t) => options.nowMs - t.occurredAtMs > URGENT_MS);
+  return [...urgent, ...backlog].slice(0, options.maxMints);
 }
 
 export interface MintAccountSource {

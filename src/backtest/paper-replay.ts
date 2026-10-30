@@ -7,7 +7,7 @@ import { candidatesFromJournal, type BacktestCandidate, type Candle } from './ca
 import type { CandleProvider, BacktestConfig, CandidateResult, BacktestSummary } from './replay.ts';
 import { runBacktest } from './replay.ts';
 import { runCycle } from '../cycle.ts';
-import { riskFromFacts, type MintFact } from '../enrichment/mint-facts.ts';
+import { nearestFact, riskFromFacts, type MintFact } from '../enrichment/mint-facts.ts';
 import type { CandidateSnapshot } from '../domain.ts';
 import type { TradeAnalytics, EquityCurve } from './analytics.ts';
 import { analyzeTrades, buildEquityCurve } from './analytics.ts';
@@ -19,6 +19,14 @@ const REJECT_REASON_NAMES: ReadonlySet<string> = new Set([
   'MINT_AUTHORITY_ACTIVE', 'FREEZE_AUTHORITY_ACTIVE', 'NO_LIQUIDITY', 'LIQUIDITY_BELOW_MINIMUM'
 ]);
 
+export type FactUsage = Readonly<{
+  mode: 'latest' | 'nearest';
+  candidates: number;
+  used: number;
+  skippedBeyondSkew: number;
+  medianAbsSkewMs: number | null;
+}>;
+
 export type GateStats = Readonly<{
   evaluated: number;
   pass: number;
@@ -26,7 +34,10 @@ export type GateStats = Readonly<{
   unknown: number;
   rejectReasons: Readonly<Record<string, number>>;
   unknownReasons: Readonly<Record<string, number>>;
+  factUsage: FactUsage;
 }>;
+
+export type FactHistory = ReadonlyMap<string, readonly MintFact[]>;
 
 export type ReplayOptions = Readonly<{
   factsMaxAgeMs: number;
@@ -35,30 +46,49 @@ export type ReplayOptions = Readonly<{
   // live stream, where the candidate is judged on arrival; +60s keeps it
   // aligned with the entry-candle convention of replay.ts).
   decisionDelayMs?: number;
+  // 'nearest' (default when history is supplied): the snapshot fetched
+  // closest to the decision time, rejected if |skew| > factsMaxAgeMs — old
+  // cohorts genuinely lack entry-time data and must read as UNKNOWN.
+  // 'latest': carry-forward merged view — descriptive statistics only.
+  factSelection?: 'latest' | 'nearest';
 }>;
 
 export type FilteredCandidates = Readonly<{ stats: GateStats; passed: readonly BacktestCandidate[] }>;
 
-// The gate runs at decisionTime = occurrence + delay. Liquidity facts are a
-// POINT-IN-TIME snapshot from fetchedAt (often later than the candidate):
-// consumers must treat PASS-cohort results as descriptive, never as an
-// entry-time guarantee (documented in docs/backtest-data-sources.md).
+// The gate runs at decisionTime = occurrence + delay. In 'nearest' mode the
+// fact used is the snapshot closest to decisionTime; in 'latest' mode it is
+// the merged carry-forward view (survivorship-biased for old cohorts — the
+// mode choice is reported in every stats object so readers cannot forget it).
 export function gateCandidates(
   candidates: readonly BacktestCandidate[],
   facts: ReadonlyMap<string, MintFact>,
-  options: ReplayOptions
+  options: ReplayOptions,
+  history?: FactHistory
 ): FilteredCandidates {
   const decisionDelayMs = options.decisionDelayMs ?? 60_000;
+  const mode = options.factSelection ?? (history ? 'nearest' : 'latest');
   const rejectReasons: Record<string, number> = {};
   const unknownReasons: Record<string, number> = {};
   const passed: BacktestCandidate[] = [];
+  const skews: number[] = [];
+  let used = 0;
+  let skippedBeyondSkew = 0;
   let pass = 0;
   let reject = 0;
   let unknown = 0;
   for (const candidate of candidates) {
     const decisionTimeMs = candidate.occurredAtMs + decisionDelayMs;
+    let chosen: MintFact | undefined;
+    if (mode === 'nearest' && history) {
+      const nearest = nearestFact(history.get(candidate.mint), decisionTimeMs, options.factsMaxAgeMs);
+      if (nearest) { chosen = nearest.fact; used++; skews.push(nearest.skewMs); }
+      else if (history.get(candidate.mint)?.length) skippedBeyondSkew++;
+    } else {
+      chosen = facts.get(candidate.mint);
+      if (chosen) used++;
+    }
     const enriched = riskFromFacts(
-      facts.get(candidate.mint),
+      chosen,
       {
         mintAuthorityRevoked: candidate.mintAuthorityRevoked,
         freezeAuthorityRevoked: candidate.freezeAuthorityRevoked
@@ -98,8 +128,13 @@ export function gateCandidates(
       }
     }
   }
+  const sortedSkews = skews.sort((a, b) => a - b);
+  const factUsage: FactUsage = {
+    mode, candidates: candidates.length, used, skippedBeyondSkew,
+    medianAbsSkewMs: sortedSkews.length > 0 ? sortedSkews[Math.floor(sortedSkews.length / 2)] : null
+  };
   return {
-    stats: { evaluated: candidates.length, pass, reject, unknown, rejectReasons, unknownReasons },
+    stats: { evaluated: candidates.length, pass, reject, unknown, rejectReasons, unknownReasons, factUsage },
     passed
   };
 }
@@ -118,10 +153,11 @@ export async function replayPaper(
   provider: CandleProvider,
   config: BacktestConfig,
   facts: ReadonlyMap<string, MintFact>,
-  options: ReplayOptions
+  options: ReplayOptions,
+  history?: FactHistory
 ): Promise<PaperReplayResult> {
   const candidates = candidatesFromJournal(journalLines);
-  const filtered = gateCandidates(candidates, facts, options);
+  const filtered = gateCandidates(candidates, facts, options, history);
   const { results, summary } = await runBacktest(filtered.passed, provider, config);
   const analytics = analyzeTrades(results);
   const curve: EquityCurve = buildEquityCurve(results);
@@ -155,10 +191,11 @@ export async function replayPaperGrid(
     candidates: readonly BacktestCandidate[],
     provider: CandleProvider,
     config: BacktestConfig
-  ) => Promise<readonly unknown[]>
+  ) => Promise<readonly unknown[]>,
+  history?: FactHistory
 ): Promise<GridReplayResult> {
   const candidates = candidatesFromJournal(journalLines);
-  const filtered = gateCandidates(candidates, facts, options);
+  const filtered = gateCandidates(candidates, facts, options, history);
   const rows = await gridRunner(filtered.passed, provider, config);
   return { gate: filtered.stats, rows };
 }

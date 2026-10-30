@@ -8,7 +8,7 @@ import { FileCandleStore } from './backtest/candle-store.ts';
 import { replayPaper, replayPaperGrid } from './backtest/paper-replay.ts';
 import { DEFAULT_CONFIG, type BacktestConfig } from './backtest/replay.ts';
 import { runPolicyGrid } from './backtest/analytics.ts';
-import { loadMintFacts } from './enrichment/mint-facts.ts';
+import { loadMintFacts, loadMintFactHistory } from './enrichment/mint-facts.ts';
 import type { Timeframe } from './backtest/gecko.ts';
 
 export type ReplayArgs = Readonly<{
@@ -19,13 +19,15 @@ export type ReplayArgs = Readonly<{
   aggregate: number;
   minLiquidityUsd: number;
   factsMaxAgeHours: number;
+  factSelection: 'nearest' | 'latest';
   config: BacktestConfig;
   grid: boolean;
 }>;
 
 const CAVEATS: readonly string[] = [
-  'sidecar liquidity facts are POINT-IN-TIME snapshots (fetchedAt), often later than the candidate: PASS-cohort results are descriptive statistics, not an entry-time guarantee (docs/backtest-data-sources.md)',
-  'authority facts are treated as time-constant because revocation is irreversible; liquidity is not',
+  'fact-selection=nearest: only the sidecar snapshot CLOSEST to decision time is used, and only within facts-max-age-hours (default 48) — old cohorts without an entry-adjacent fetch read as UNKNOWN instead of borrowing a week-later survivorship-biased number',
+  'fact-selection=latest: carry-forward merged snapshot (descriptive statistics only — liquidity at fetchedAt is NOT liquidity at entry)',
+  'authority permanence caveat: revocation could have occurred between graduation and the fetch; within-48h nearest snapshots minimize but do not eliminate this',
   'the LLM screener agent is NOT invoked in replay; the deterministic gate+screen alone decide',
   'all fills are paper: no wallet, no signer, no transaction submission exists in this code path'
 ];
@@ -42,7 +44,8 @@ export function parseReplayArgs(argv: readonly string[]): ReplayArgs {
   let timeframe: Timeframe = 'minute';
   let aggregate = 5;
   let minLiquidityUsd = 1_000;
-  let factsMaxAgeHours = 720;
+  let factsMaxAgeHours = 48;
+  let factSelection: 'nearest' | 'latest' = 'nearest';
   let config: BacktestConfig = DEFAULT_CONFIG;
   let grid = false;
   const overrides: Partial<{ entryDelayMinutes: number; maxHoldHours: number; windowDays: number;
@@ -61,6 +64,11 @@ export function parseReplayArgs(argv: readonly string[]): ReplayArgs {
     else if (argument === '--aggregate') aggregate = Number(value(argument));
     else if (argument === '--min-liquidity-usd') minLiquidityUsd = parseInteger(value(argument), argument);
     else if (argument === '--facts-max-age-hours') factsMaxAgeHours = parseInteger(value(argument), argument);
+    else if (argument === '--fact-selection') {
+      const v = value(argument);
+      if (v !== 'nearest' && v !== 'latest') throw new Error('Invalid --fact-selection value');
+      factSelection = v;
+    }
     else if (argument === '--entry-delay-minutes') overrides.entryDelayMinutes = parseInteger(value(argument), argument);
     else if (argument === '--max-hold-hours') overrides.maxHoldHours = parseInteger(value(argument), argument);
     else if (argument === '--window-days') overrides.windowDays = parseInteger(value(argument), argument);
@@ -99,7 +107,7 @@ export function parseReplayArgs(argv: readonly string[]): ReplayArgs {
     }
   }
   return { journalPath, candlesDir, factsPath, timeframe, aggregate,
-    minLiquidityUsd, factsMaxAgeHours, config, grid };
+    minLiquidityUsd, factsMaxAgeHours, factSelection, config, grid };
 }
 
 function emit(value: Record<string, unknown>): void {
@@ -118,27 +126,31 @@ export async function runPaperReplay(args: ReplayArgs): Promise<void> {
   const store = new FileCandleStore(args.candlesDir, { timeframe: args.timeframe, aggregate: args.aggregate });
   const journalLines = (await readFile(args.journalPath, 'utf8')).split('\n')
     .filter((line) => line.trim().length > 0);
-  const facts = args.factsPath.trim().length > 0 ? await loadMintFacts(args.factsPath) : new Map();
+  const wantFacts = args.factsPath.trim().length > 0;
+  const facts = wantFacts ? await loadMintFacts(args.factsPath) : new Map();
+  const history = wantFacts && args.factSelection === 'nearest'
+    ? await loadMintFactHistory(args.factsPath) : undefined;
   const options = {
     factsMaxAgeMs: args.factsMaxAgeHours * 3_600_000,
     minLiquidityUsd: args.minLiquidityUsd,
-    decisionDelayMs: args.config.entryDelayMs
+    decisionDelayMs: args.config.entryDelayMs,
+    factSelection: args.factSelection
   };
   emit({
     mode: 'replay-start', journalLines: journalLines.length, factsLoaded: facts.size,
     grid: args.grid, minLiquidityUsd: args.minLiquidityUsd, factsMaxAgeHours: args.factsMaxAgeHours,
-    caveats: CAVEATS, safety: safety()
+    factSelection: args.factSelection, caveats: CAVEATS, safety: safety()
   });
   if (args.grid) {
     const { gate, rows } = await replayPaperGrid(journalLines, store.provider(), args.config, facts, options,
-      runPolicyGrid);
+      runPolicyGrid, history);
     emit({ mode: 'replay-gate', gate, safety: safety() });
     for (const row of rows as readonly { label?: string; policy?: unknown; summary?: unknown; analytics?: unknown }[]) {
       emit({ mode: 'replay-grid-row', label: row.label, policy: row.policy, summary: row.summary,
         analytics: row.analytics });
     }
   } else {
-    const result = await replayPaper(journalLines, store.provider(), args.config, facts, options);
+    const result = await replayPaper(journalLines, store.provider(), args.config, facts, options, history);
     emit({ mode: 'replay-gate', gate: result.gate, safety: safety() });
     emit({ mode: 'replay-result', summary: result.summary, analytics: result.analytics,
       equity: result.equity, safety: safety() });

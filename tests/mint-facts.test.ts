@@ -8,8 +8,9 @@ import { runCycle } from '../src/cycle.ts';
 import type { CandidateSnapshot } from '../src/domain.ts';
 import { parsePoolInfoPayload } from '../src/backtest/gecko.ts';
 import {
-  decodeMintAuthorityState, loadMintFacts, parseMintFactLine, refreshMintFacts,
-  riskFromFacts, selectPendingTargets, type MintFact, type PendingTarget
+  decodeMintAuthorityState, loadMintFactHistory, loadMintFacts, nearestFact,
+  parseMintFactLine, refreshMintFacts, riskFromFacts, selectPendingTargets,
+  type MintFact, type PendingTarget
 } from '../src/enrichment/mint-facts.ts';
 import { PublicRpcClient, type JsonRpcFetcher } from '../src/providers/solana/public-rpc.ts';
 import { createMintAccountSource, createPoolLiquiditySource } from '../src/refresh-facts.ts';
@@ -130,6 +131,50 @@ test('target selection honors recheck intervals and freezes out-of-window histor
     nowMs, recheckMs: 24 * hour, windowMs: 14 * day, maxMints: 10
   });
   assert.deepEqual(pending.map((t) => t.mint).sort(), [MINT, MINT3, MINT5].sort());
+});
+
+test('budget priority takes recent cohorts newest-first, then in-window backlog oldest-first', () => {
+  const nowMs = Date.parse('2026-10-30T12:00:00.000Z');
+  const hour = 3_600_000;
+  const day = 24 * hour;
+  const pending = selectPendingTargets([
+    { mint: MINT2, pool: POOL, occurredAtMs: nowMs - 6 * day },    // in-window backlog
+    { mint: MINT3, pool: POOL, occurredAtMs: nowMs - 10 * day },   // in-window backlog, OLDER event
+    { mint: MINT4, pool: POOL, occurredAtMs: nowMs - 20 * hour },  // urgent, newest
+    { mint: MINT, pool: POOL, occurredAtMs: nowMs - 2 * day }      // urgent, older
+  ], new Map(), { nowMs, recheckMs: 24 * hour, windowMs: 14 * day, maxMints: 3 });
+  assert.deepEqual(pending.map((t) => t.mint), [MINT4, MINT, MINT3]);
+});
+
+test('nearestFact picks the entry-adjacent snapshot and rejects far ones', () => {
+  const decision = Date.parse('2026-10-25T12:00:00.000Z');
+  const rows = [
+    { v: 1 as const, mint: MINT, pool: POOL, source: 'gt', fetchedAt: '2026-10-30T00:00:00.000Z',
+      mintAuthorityRevoked: true, freezeAuthorityRevoked: true, liquidityUsd: 9000 },
+    { v: 1 as const, mint: MINT, pool: POOL, source: 'rpc+gt', fetchedAt: '2026-10-25T18:00:00.000Z',
+      mintAuthorityRevoked: true, freezeAuthorityRevoked: true, liquidityUsd: 120 }
+  ];
+  const near = nearestFact(rows, decision, 48 * 3_600_000);
+  assert.ok(near);
+  assert.equal(near.fact.liquidityUsd, 120); // six-hours-later snapshot, not the +5-day one
+  assert.equal(near.skewMs, 6 * 3_600_000);
+  assert.equal(nearestFact([rows[0]], decision, 48 * 3_600_000), null);
+  assert.equal(nearestFact(undefined, decision, 48 * 3_600_000), null);
+});
+
+test('loadMintFactHistory groups every row per mint in fetched order', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'mint-history-'));
+  try {
+    const path = join(dir, 'mint-facts.jsonl');
+    const old = fact({ fetchedAt: '2026-10-29T00:00:00.000Z', liquidityUsd: 1 });
+    const recent = fact({ fetchedAt: '2026-10-30T00:00:00.000Z', liquidityUsd: 2 });
+    // deliberately unsorted file order
+    await writeFile(path, `${JSON.stringify(recent)}\n${JSON.stringify(old)}\n`, 'utf8');
+    const history = await loadMintFactHistory(path);
+    assert.deepEqual(history.get(MINT)?.map((row) => row.liquidityUsd), [1, 2]);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });
 
 test('refresh writes one sidecar row per target with source labels', async () => {

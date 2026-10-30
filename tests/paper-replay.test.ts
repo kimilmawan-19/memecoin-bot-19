@@ -53,7 +53,46 @@ test('paper gate reproduces the live decision stack over mixed evidence states',
   assert.deepEqual(stats.unknownReasons, {
     MINT_AUTHORITY_UNKNOWN: 2, FREEZE_AUTHORITY_UNKNOWN: 2, LIQUIDITY_UNKNOWN: 3
   });
+  assert.deepEqual(stats.factUsage, {
+    mode: 'latest', candidates: 6, used: 4, skippedBeyondSkew: 0, medianAbsSkewMs: null
+  });
   assert.deepEqual(passed, [PASSING]);
+});
+
+test('nearest mode uses the entry-adjacent snapshot, not the week-later one', () => {
+  // PASSING.mint was fetched +60s with tiny liquidity and +7d with big
+  // liquidity: 'latest' would borrow the survivor (PASS), 'nearest' must use
+  // the entry-time truth (REJECT below-minimum).
+  const history = new Map([[PASSING.mint, [
+    { ...fact(PASSING.mint, { liquidityUsd: 100 }),
+      fetchedAt: new Date(base + 60_000).toISOString() },
+    fact(PASSING.mint, { fetchedAt: new Date(base + 7 * 86_400_000).toISOString() })
+  ].sort((a, b) => Date.parse(a.fetchedAt) - Date.parse(b.fetchedAt)) as unknown as MintFact[]]]);
+  const nearestRun = gateCandidates([PASSING], factsMap, {
+    factsMaxAgeMs: 48 * 3_600_000, minLiquidityUsd: 1_000, factSelection: 'nearest'
+  }, history);
+  assert.equal(nearestRun.stats.pass, 0);
+  assert.deepEqual(nearestRun.stats.rejectReasons, { LIQUIDITY_BELOW_MINIMUM: 1 });
+  assert.equal(nearestRun.stats.factUsage.mode, 'nearest');
+  assert.equal(nearestRun.stats.factUsage.used, 1);
+  assert.ok(nearestRun.stats.factUsage.medianAbsSkewMs !== null);
+  assert.ok(nearestRun.stats.factUsage.medianAbsSkewMs < 3_600_000);
+  // The same candidate under 'latest' would have PASSED via the +7d row:
+  assert.equal(gateCandidates([PASSING], new Map([[PASSING.mint,
+    fact(PASSING.mint)]]), { factsMaxAgeMs: 48 * 3_600_000, minLiquidityUsd: 1_000 }).stats.pass, 1);
+});
+
+test('nearest mode refuses to borrow far-future snapshots for old cohorts', () => {
+  // Only snapshot for NOFACT.mint was fetched 10 days after the event.
+  const history = new Map([[NOFACT.mint, [fact(NOFACT.mint, {
+    fetchedAt: new Date(base + 10 * 86_400_000).toISOString()
+  })] as unknown as MintFact[]]]);
+  const run = gateCandidates([NOFACT], new Map(), {
+    factsMaxAgeMs: 48 * 3_600_000, minLiquidityUsd: 1_000, factSelection: 'nearest'
+  }, history);
+  assert.equal(run.stats.unknown, 1);
+  assert.equal(run.stats.factUsage.used, 0);
+  assert.equal(run.stats.factUsage.skippedBeyondSkew, 1);
 });
 
 test('min-liquidity threshold turns the low-liquidity reject into a pass', () => {
@@ -119,7 +158,10 @@ test('replay CLI arguments fail closed and policy overrides rebuild config', () 
   assert.equal(defaults.grid, false);
   assert.equal(defaults.minLiquidityUsd, 1_000);
   assert.equal(defaults.factsPath, '');
+  assert.equal(defaults.factSelection, 'nearest');
+  assert.equal(defaults.factsMaxAgeHours, 48);
   assert.throws(() => parseReplayArgs(['--min-liquidity-usd', '-5']), /Invalid --min-liquidity-usd value/);
+  assert.throws(() => parseReplayArgs(['--fact-selection', 'sideways']), /Invalid --fact-selection value/);
   assert.throws(() => parseReplayArgs(['--nope']), /Unknown argument/);
   const tuned = parseReplayArgs(['--grid', '--stop-loss-pct', '20', '--facts-path', 'x.jsonl']);
   assert.equal(tuned.grid, true);
