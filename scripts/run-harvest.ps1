@@ -31,7 +31,14 @@ try {
   $logDirectory = Join-Path $repoRoot 'data'
   if (-not (Test-Path $logDirectory)) { New-Item -ItemType Directory -Path $logDirectory -Force | Out-Null }
   $logPath = Join-Path $logDirectory 'harvest.log'
-  Add-Content -Path $logPath -Value ('--- {0} harvest start (journal: {1}) ---' -f (Get-Date).ToString('s'), $JournalPath) -Encoding UTF8
+  # OneDrive can hold transient locks on busy logs; never let logging kill a
+  # scheduled run — fall back to a fresh timestamped file.
+  $harvestHeader = '--- {0} harvest start (journal: {1}) ---' -f (Get-Date).ToString('s'), $JournalPath
+  try { Add-Content -Path $logPath -Value $harvestHeader -Encoding UTF8 -ErrorAction Stop }
+  catch {
+    $logPath = Join-Path $logDirectory ('harvest-{0}.log' -f (Get-Date -Format 'yyyyMMdd-HHmmss'))
+    Add-Content -Path $logPath -Value ($harvestHeader + ' [fallback log: primary was locked]') -Encoding UTF8 -ErrorAction SilentlyContinue
+  }
   $arguments = @(
     'src/harvest-candles.ts',
     '--journal-path', $JournalPath,

@@ -41,8 +41,16 @@ Push-Location $repoRoot
 try {
   $logDirectory = Join-Path $repoRoot 'data'
   if (-not (Test-Path $logDirectory)) { New-Item -ItemType Directory -Path $logDirectory -Force | Out-Null }
+  # OneDrive (Documents folder) can hold transient exclusive handles on busy
+  # log files; if the primary path is locked, fall back to a fresh timestamped
+  # log so a scheduled run NEVER dies at the logging step itself.
   $logPath = Join-Path $logDirectory 'facts.log'
-  Add-Content -Path $logPath -Value ('--- {0} facts start (journal: {1}) ---' -f (Get-Date).ToString('s'), $JournalPath) -Encoding UTF8
+  $header = '--- {0} facts start (journal: {1}) ---' -f (Get-Date).ToString('s'), $JournalPath
+  try { Add-Content -Path $logPath -Value $header -Encoding UTF8 -ErrorAction Stop }
+  catch {
+    $logPath = Join-Path $logDirectory ('facts-{0}.log' -f (Get-Date -Format 'yyyyMMdd-HHmmss'))
+    Add-Content -Path $logPath -Value ($header + ' [fallback log: primary was locked]') -Encoding UTF8 -ErrorAction SilentlyContinue
+  }
   $arguments = @(
     'src/refresh-facts.ts',
     '--journal-path', $JournalPath,
