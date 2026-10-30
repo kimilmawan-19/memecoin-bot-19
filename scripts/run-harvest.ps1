@@ -7,6 +7,12 @@ param(
   [string]$CandlesDir = '',
   [ValidateRange(1, 30)]
   [int]$RequestsPerMinute = 25,
+  # In-process wall-clock deadline: Task Scheduler's ExecutionTimeLimit failed
+  # to kill a slept-over instance on Oct 30 (5.9h zombie holding the GT
+  # budget). Default 150 min finishes cleanly before the 3h hard limit;
+  # harvest is idempotent, so an early stop simply resumes tomorrow.
+  [ValidateRange(0, 1440)]
+  [int]$DeadlineMinutes = 150,
   [switch]$DryRun
 )
 
@@ -43,7 +49,8 @@ try {
     'src/harvest-candles.ts',
     '--journal-path', $JournalPath,
     '--candles-dir', $CandlesDir,
-    '--requests-per-minute', $RequestsPerMinute
+    '--requests-per-minute', $RequestsPerMinute,
+    '--deadline-minutes', $DeadlineMinutes
   )
   if ($DryRun) { $arguments += '--dry-run' }
   & node @arguments 2>&1 | Tee-Object -FilePath $logPath -Append

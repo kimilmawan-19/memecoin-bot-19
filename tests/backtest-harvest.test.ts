@@ -373,6 +373,9 @@ test('harvest and backtest CLI argument parsing stays strict', () => {
   assert.equal(defaults.refreshHours, 24);
   assert.equal(defaults.minPoolAgeHours, 24);
   assert.equal(defaults.dryRun, false);
+  assert.equal(defaults.deadlineMinutes, 0);
+  assert.equal(parseHarvestArgs(['--deadline-minutes', '150']).deadlineMinutes, 150);
+  assert.throws(() => parseHarvestArgs(['--deadline-minutes', '1441']), /Invalid harvest arguments/);
   assert.throws(() => parseHarvestArgs(['--aggregate', '7']), /Invalid harvest arguments/);
   assert.throws(() => parseHarvestArgs(['--requests-per-minute', '31']), /Invalid harvest arguments/);
   assert.throws(() => parseHarvestArgs(['--nope']), /Unknown argument/);
@@ -380,4 +383,29 @@ test('harvest and backtest CLI argument parsing stays strict', () => {
   assert.equal(backtest.config.stopLossFraction, 0.25);
   assert.equal(backtest.config.maxHoldMs, 3 * 3_600_000);
   assert.throws(() => parseBacktestArgs(['--stop-loss-pct', 'abc']), /invalid backtest arguments|Missing value/);
+});
+
+test('harvest stops at its wall-clock deadline before requesting anything', async () => {
+  await withStore(async (_dir, store) => {
+    const gecko = new FakeGecko(new Map());
+    const logs: Array<Record<string, unknown>> = [];
+    const windows = [
+      { pool: POOL, sinceMs: T0 - 3 * 86_400_000, untilMs: T0 - 2 * 86_400_000 },
+      { pool: POOL_B, sinceMs: T0 - 3 * 86_400_000, untilMs: T0 - 2 * 86_400_000 }
+    ];
+    const counts = await harvestWindows(
+      { store, gecko, now: () => T0, log: async (entry) => { logs.push(entry); } },
+      windows,
+      {
+        pageLimit: 1_000, maxPagesPerPool: 2, refreshIntervalMs: 86_400_000,
+        missingRecheckMs: 86_400_000, minPoolAgeMs: 86_400_000,
+        deadlineMs: T0 - 1 // already past when the first window is reached
+      }
+    );
+    assert.equal(gecko.requests.length, 0, 'deadline must stop the loop before any fetch');
+    assert.deepEqual(counts, { fetched: 0, skipped: 0, missing: 0, failed: 0, pages: 0 });
+    assert.equal(logs.length, 1);
+    assert.equal(logs[0].mode, 'harvest-deadline');
+    assert.equal(logs[0].stoppedBeforePool, POOL);
+  });
 });

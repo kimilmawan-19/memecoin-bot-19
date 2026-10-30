@@ -20,6 +20,7 @@ export type HarvestArgs = Readonly<{
   refreshHours: number;
   minPoolAgeHours: number;
   missingRecheckHours: number;
+  deadlineMinutes: number;
   dryRun: boolean;
 }>;
 
@@ -36,6 +37,7 @@ export function parseHarvestArgs(argv: readonly string[]): HarvestArgs {
   let refreshHours = 24;
   let minPoolAgeHours = 24;
   let missingRecheckHours = 24;
+  let deadlineMinutes = 0;
   let dryRun = false;
 
   for (let index = 0; index < argv.length; index++) {
@@ -57,6 +59,7 @@ export function parseHarvestArgs(argv: readonly string[]): HarvestArgs {
     else if (argument === '--refresh-hours') refreshHours = Number(value(argument));
     else if (argument === '--min-pool-age-hours') minPoolAgeHours = Number(value(argument));
     else if (argument === '--missing-recheck-hours') missingRecheckHours = Number(value(argument));
+    else if (argument === '--deadline-minutes') deadlineMinutes = Number(value(argument));
     else if (argument === '--dry-run') dryRun = true;
     else throw new Error(`Unknown argument ${argument}`);
   }
@@ -69,12 +72,14 @@ export function parseHarvestArgs(argv: readonly string[]): HarvestArgs {
       !Number.isInteger(maxPools) || maxPools < 0 || maxPools > 1_000_000 ||
       !Number.isInteger(refreshHours) || refreshHours < 1 || refreshHours > 72 ||
       !Number.isInteger(minPoolAgeHours) || minPoolAgeHours < 0 || minPoolAgeHours > 168 ||
-      !Number.isInteger(missingRecheckHours) || missingRecheckHours < 1 || missingRecheckHours > 168) {
+      !Number.isInteger(missingRecheckHours) || missingRecheckHours < 1 || missingRecheckHours > 168 ||
+      !Number.isInteger(deadlineMinutes) || deadlineMinutes < 0 || deadlineMinutes > 1_440) {
     throw new Error('Invalid harvest arguments');
   }
   return {
     journalPath, candlesDir, timeframe, aggregate, requestsPerMinute, pageLimit,
-    maxPages, windowDays, maxPools, refreshHours, minPoolAgeHours, missingRecheckHours, dryRun
+    maxPages, windowDays, maxPools, refreshHours, minPoolAgeHours, missingRecheckHours,
+    deadlineMinutes, dryRun
   };
 }
 
@@ -101,7 +106,8 @@ export async function runHarvest(args: HarvestArgs): Promise<HarvestCounts> {
   emit({
     mode: 'harvest-start', candidates: candidates.length, pools: windows.length,
     timeframe: args.timeframe, aggregate: args.aggregate,
-    requestsPerMinute: args.requestsPerMinute, dryRun: args.dryRun, safety: safety()
+    requestsPerMinute: args.requestsPerMinute, deadlineMinutes: args.deadlineMinutes,
+    dryRun: args.dryRun, safety: safety()
   });
   if (args.dryRun) {
     const preview = windows.slice(0, 20);
@@ -126,7 +132,10 @@ export async function runHarvest(args: HarvestArgs): Promise<HarvestCounts> {
       maxPagesPerPool: args.maxPages,
       refreshIntervalMs: args.refreshHours * 3_600_000,
       missingRecheckMs: args.missingRecheckHours * 3_600_000,
-      minPoolAgeMs: args.minPoolAgeHours * 3_600_000
+      minPoolAgeMs: args.minPoolAgeHours * 3_600_000,
+      ...(args.deadlineMinutes > 0
+        ? { deadlineMs: Date.now() + args.deadlineMinutes * 60_000 }
+        : {})
     }
   );
 }

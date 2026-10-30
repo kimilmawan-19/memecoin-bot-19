@@ -11,6 +11,9 @@ import { safePollFailureDetail } from './discovery/poll-diagnostics.ts';
 import { reconcileSlotRange } from './discovery/reconcile.ts';
 import { openEventJournal } from './discovery/event-journal.ts';
 import { openCreditBudget } from './discovery/credit-ledger.ts';
+import {
+  AUDIT_STATE_FILENAME, initialAuditDelayMs, readAuditStateMs, writeAuditStateMs
+} from './discovery/audit-state.ts';
 import { DiscoveryStreamSession } from './discovery/stream-session.ts';
 import { HeliusReadOnlyClient, SOLANA_MAINNET_GENESIS_HASH } from './providers/solana/helius-readonly.ts';
 import { HeliusParsedStreamsClient } from './providers/solana/parsed-streams.ts';
@@ -39,6 +42,7 @@ type Arguments = Readonly<{
   factsPath: string | null;
   factsMaxAgeHours: number;
   minLiquidityUsd: number;
+  auditStatePath: string | null;
 }>;
 
 let failureStage = 'starting';
@@ -112,6 +116,9 @@ async function main(): Promise<void> {
     // authority evidence, stale/missing facts keep the gate UNKNOWN.
     failureStage = 'loading mint facts';
     const factsPath = args.factsPath ?? join(dirname(statePath), MINT_FACTS_FILENAME);
+    // Audit timer state lives next to the checkpoint so every restart can
+    // resume the wall-clock schedule instead of resetting a multi-hour timer.
+    const auditStatePath = args.auditStatePath ?? join(dirname(statePath), AUDIT_STATE_FILENAME);
     let facts = await loadMintFacts(factsPath);
     let factsMtimeMs = Number.NaN;
     let factsCheckedAtMs = 0;
@@ -159,6 +166,14 @@ async function main(): Promise<void> {
           observed: audit.observed,
           safety: safety()
         });
+        // Only a completed audit advances the wall-clock schedule; write
+        // failures are advisory (a lost stamp just delays the next audit by
+        // one interval, never skips it).
+        try {
+          await writeAuditStateMs(auditStatePath, Date.now());
+        } catch {
+          /* advisory persistence */
+        }
       },
       verify: (signature) => rpc.discovery.transaction(signature),
       finalizedSlot: () => rpc.finalizedSlot(),
@@ -234,12 +249,28 @@ async function main(): Promise<void> {
         rejectDone(error instanceof Error ? error : new Error('Discovery stream health check failed'));
       });
     }, 5 * 60_000);
-    const audit = setInterval(() => {
-      session?.auditRecent().catch((error: unknown) => {
-        void session?.stop();
-        rejectDone(error instanceof Error ? error : new Error('Discovery stream audit failed'));
-      });
-    }, args.auditIntervalMinutes * 60_000);
+    // Wall-clock audit schedule: the first fire happens after the interval
+    // MINUS time already elapsed since the last successful audit (floor 60s
+    // for stream setup), so connection churn every ~11-30 minutes can no
+    // longer reset the timer forever — on Oct 30 six restarts produced zero
+    // audits with the old session-local setInterval.
+    const auditIntervalMs = args.auditIntervalMinutes * 60_000;
+    let auditTimer: ReturnType<typeof setTimeout> | null = null;
+    const scheduleAudit = (delayMs: number): void => {
+      auditTimer = setTimeout(() => {
+        session?.auditRecent().catch((error: unknown) => {
+          void session?.stop();
+          rejectDone(error instanceof Error ? error : new Error('Discovery stream audit failed'));
+        });
+        // Chain the next slot regardless: failures reject `done` (the session
+        // ends and a fresh one recomputes from persisted state); successes
+        // were stamped inside onAudit.
+        scheduleAudit(auditIntervalMs);
+      }, delayMs);
+    };
+    scheduleAudit(initialAuditDelayMs(
+      auditIntervalMs, await readAuditStateMs(auditStatePath), Date.now()
+    ));
 
     let statusTimer: ReturnType<typeof setInterval> | null = null;
     try {
@@ -279,7 +310,7 @@ async function main(): Promise<void> {
       if (statusTimer) clearInterval(statusTimer);
       if (runtimeTimer) clearTimeout(runtimeTimer);
       clearInterval(health);
-      clearInterval(audit);
+      if (auditTimer) clearTimeout(auditTimer);
       await session.stop();
     }
   });
@@ -306,6 +337,7 @@ function parseArguments(argv: readonly string[]): Arguments {
   let factsPath: string | null = null;
   let factsMaxAgeHours = 48;
   let minLiquidityUsd = 1_000;
+  let auditStatePath: string | null = null;
   for (let index = 0; index < argv.length; index++) {
     const argument = argv[index];
     if (argument === '--max-gap-slots') {
@@ -346,6 +378,8 @@ function parseArguments(argv: readonly string[]): Arguments {
       backupConnections = parseInteger(argv[++index], '--backup-connections');
     } else if (argument === '--facts-path') {
       factsPath = parsePath(argv[++index], '--facts-path');
+    } else if (argument === '--audit-state-path') {
+      auditStatePath = parsePath(argv[++index], '--audit-state-path');
     } else if (argument === '--facts-max-age-hours') {
       factsMaxAgeHours = parseInteger(argv[++index], '--facts-max-age-hours');
     } else if (argument === '--min-liquidity-usd') {
@@ -377,7 +411,7 @@ function parseArguments(argv: readonly string[]): Arguments {
     auditIntervalMinutes, auditSlots, auditLagSlots, auditMaxCredits,
     statePath, scope, dailyCreditCap, maxRuntimeMinutes, maxConsecutiveDiscards,
     statusIntervalSeconds, journalPath, keepaliveSeconds, maxReconnectAttempts,
-    backupConnections, factsPath, factsMaxAgeHours, minLiquidityUsd
+    backupConnections, factsPath, factsMaxAgeHours, minLiquidityUsd, auditStatePath
   };
 }
 

@@ -34,6 +34,11 @@ export type HarvestOptions = Readonly<{
   refreshIntervalMs: number;
   missingRecheckMs: number;
   minPoolAgeMs: number;
+  // Wall-clock stop boundary (epoch ms); 0/undefined = unlimited. The Task
+  // Scheduler's ExecutionTimeLimit failed to kill a slept-over run on Oct 30
+  // (5.9h zombie holding the GT budget), so the deadline lives in-process —
+  // harvest is idempotent, an early exit simply resumes on the next run.
+  deadlineMs?: number;
 }>;
 
 export type HarvestCounts = Readonly<{
@@ -71,6 +76,14 @@ export async function harvestWindows(
   const counts = { fetched: 0, skipped: 0, missing: 0, failed: 0, pages: 0 };
 
   for (const window of windows) {
+    if (options.deadlineMs !== undefined && options.deadlineMs > 0 &&
+        now() >= options.deadlineMs) {
+      await log({
+        mode: 'harvest-deadline', deadlineMs: options.deadlineMs,
+        stoppedBeforePool: window.pool
+      });
+      break;
+    }
     let existing: Candle[];
     let meta: PoolHarvestMeta | null;
     try {
