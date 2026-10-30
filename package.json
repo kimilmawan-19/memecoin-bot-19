@@ -14,6 +14,7 @@
     "backtest:eval": "node src/model-eval.ts",
     "backtest:qa": "node src/qa-report.ts",
     "backtest:facts": "node src/refresh-facts.ts",
+    "backtest:replay": "node src/paper-replay.ts",
     "test": "node --test tests/*.test.ts",
     "typecheck": "tsc -p tsconfig.json"
   },
