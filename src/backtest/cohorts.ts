@@ -1,7 +1,7 @@
 // P1: cohort labels and features derived from cached candles. Pure and
 // offline — every function takes plain data, no network, no clock.
 import type { BacktestCandidate, Candle } from './candles.ts';
-import { riskFromFacts, type MintFact } from '../enrichment/mint-facts.ts';
+import { nearestFact, riskFromFacts, type MintFact } from '../enrichment/mint-facts.ts';
 
 export type HorizonKey = 'h24' | 'h48' | 'd7';
 export type LaggedHorizonKey = 'h24' | 'h48';
@@ -265,6 +265,13 @@ export type SidecarFacts = Readonly<{
   map: ReadonlyMap<string, MintFact>;
   nowMs: number;
   maxAgeMs: number;
+  // 'nearest' mirrors paper-replay's entry-time semantics: use only the
+  // snapshot closest to the candidate OCCURRENCE, and only if |skew| fits
+  // maxAgeMs — cohorts whose nearest fetch is far read UNKNOWN instead of
+  // borrowing a later survivorship-biased number. 'latest' (default) measures
+  // freshness against nowMs: a descriptive join performed at evaluation time.
+  selection?: 'latest' | 'nearest';
+  history?: ReadonlyMap<string, readonly MintFact[]>;
 }>;
 
 export interface CandleSource {
@@ -288,13 +295,19 @@ export async function buildCohortRows(
     const label = labelCohort(candidate, series, options);
     let features = featureCohort(candidate, series, label, options);
     if (facts) {
+      const nearestMode = facts.selection === 'nearest' && facts.history !== undefined;
+      const chosen = nearestMode
+        ? nearestFact(facts.history.get(candidate.mint), candidate.occurredAtMs, facts.maxAgeMs)?.fact
+        : facts.map.get(candidate.mint);
       const enriched = riskFromFacts(
-        facts.map.get(candidate.mint),
+        chosen,
         {
           mintAuthorityRevoked: candidate.mintAuthorityRevoked,
           freezeAuthorityRevoked: candidate.freezeAuthorityRevoked
         },
-        facts.nowMs,
+        // nearestMode: occurrence-anchored freshness is already enforced by
+        // nearestFact's |skew| bound; latest: evaluation-now freshness as before.
+        nearestMode ? candidate.occurredAtMs : facts.nowMs,
         facts.maxAgeMs
       );
       features = {

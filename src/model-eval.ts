@@ -6,7 +6,7 @@ import { candidatesFromJournal } from './backtest/candles.ts';
 import { FileCandleStore } from './backtest/candle-store.ts';
 import { buildCohortRows, DEFAULT_COHORT_OPTIONS, type HorizonKey, type SidecarFacts } from './backtest/cohorts.ts';
 import { BASELINE_RULES, evaluateCohorts } from './backtest/evaluate.ts';
-import { loadMintFacts } from './enrichment/mint-facts.ts';
+import { loadMintFacts, loadMintFactHistory } from './enrichment/mint-facts.ts';
 import type { Timeframe } from './backtest/gecko.ts';
 
 export type EvalArgs = Readonly<{
@@ -19,6 +19,7 @@ export type EvalArgs = Readonly<{
   maxRows: number;
   factsPath: string;
   factsMaxAgeHours: number;
+  factSelection: 'latest' | 'nearest';
 }>;
 
 export function parseEvalArgs(argv: readonly string[]): EvalArgs {
@@ -31,6 +32,10 @@ export function parseEvalArgs(argv: readonly string[]): EvalArgs {
   let maxRows = 0;
   let factsPath = '';
   let factsMaxAgeHours = 48;
+  // Honest default mirrors paper-replay: cohort liquidity features come from
+  // the snapshot nearest the event, never from today's survivorship-biased
+  // merged view. --fact-selection latest restores the descriptive join.
+  let factSelection: 'latest' | 'nearest' = 'nearest';
   for (let index = 0; index < argv.length; index++) {
     const argument = argv[index];
     const value = (name: string): string => {
@@ -47,6 +52,11 @@ export function parseEvalArgs(argv: readonly string[]): EvalArgs {
     else if (argument === '--max-rows') maxRows = Number(value(argument));
     else if (argument === '--facts-path') factsPath = value(argument);
     else if (argument === '--facts-max-age-hours') factsMaxAgeHours = Number(value(argument));
+    else if (argument === '--fact-selection') {
+      const selection = value(argument);
+      if (selection !== 'nearest' && selection !== 'latest') throw new Error('Invalid --fact-selection value');
+      factSelection = selection;
+    }
     else throw new Error(`Unknown argument: ${argument}`);
   }
   if (journalPath.trim().length === 0 || candlesDir.trim().length === 0) {
@@ -59,7 +69,7 @@ export function parseEvalArgs(argv: readonly string[]): EvalArgs {
     throw new Error('Invalid facts max age');
   }
   return { journalPath, candlesDir, timeframe, aggregate, horizon, netCostBps, maxRows,
-    factsPath, factsMaxAgeHours };
+    factsPath, factsMaxAgeHours, factSelection };
 }
 
 export async function runModelEval(args: EvalArgs): Promise<void> {
@@ -69,7 +79,11 @@ export async function runModelEval(args: EvalArgs): Promise<void> {
   let facts: SidecarFacts | undefined;
   if (args.factsPath.trim().length > 0) {
     const map = await loadMintFacts(args.factsPath);
-    facts = { map, nowMs: Date.now(), maxAgeMs: args.factsMaxAgeHours * 3_600_000 };
+    const history = args.factSelection === 'nearest' ? await loadMintFactHistory(args.factsPath) : undefined;
+    facts = {
+      map, nowMs: Date.now(), maxAgeMs: args.factsMaxAgeHours * 3_600_000,
+      selection: args.factSelection, ...(history ? { history } : {})
+    };
   }
   let rows = await buildCohortRows(candidates, { candles: (pool) => store.load(pool) }, {
     ...DEFAULT_COHORT_OPTIONS, intervalMs: store.intervalMs
@@ -78,7 +92,9 @@ export async function runModelEval(args: EvalArgs): Promise<void> {
   const report = evaluateCohorts(rows, BASELINE_RULES, args.horizon, args.netCostBps / 10_000 * 100);
   process.stdout.write(`${JSON.stringify({
     mode: 'model-eval', horizon: args.horizon, candidates: candidates.length,
-    factsLoaded: facts?.map.size ?? 0, report,
+    factsLoaded: facts?.map.size ?? 0,
+    factSelection: args.factsPath.trim().length > 0 ? args.factSelection : 'none',
+    report,
     safety: { readOnly: true, signingEnabled: false, transactionsSubmitted: 0, networkAccess: false }
   })}\n`);
 }

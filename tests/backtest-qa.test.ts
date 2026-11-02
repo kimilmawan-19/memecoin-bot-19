@@ -106,4 +106,7 @@ test('qa and eval argument parsing fail closed on invalid input', () => {
   assert.throws(() => parseEvalArgs(['--facts-max-age-hours', '999']), /Invalid facts max age/);
   assert.equal(parseEvalArgs(['--horizon', 'd7', '--net-cost-bps', '0']).horizon, 'd7');
   assert.equal(parseEvalArgs(['--facts-path', 'data/mint-facts.jsonl']).factsPath, 'data/mint-facts.jsonl');
+  assert.equal(parseEvalArgs([]).factSelection, 'nearest');
+  assert.equal(parseEvalArgs(['--fact-selection', 'latest']).factSelection, 'latest');
+  assert.throws(() => parseEvalArgs(['--fact-selection', 'sideways']), /Invalid --fact-selection value/);
 });

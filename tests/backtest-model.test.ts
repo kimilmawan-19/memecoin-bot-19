@@ -253,6 +253,38 @@ test('buildCohortRows joins the mint-facts sidecar: fresh facts fill authorities
   assert.equal(staleRows[0].features.liquidityUsd, null);
 });
 
+test('nearest selection joins the entry-adjacent snapshot, not the merged latest view', async () => {
+  const series = syntheticSeries();
+  const near: MintFact = {
+    v: 1, mint: MINT, pool: POOL, source: 'rpc+gt',
+    fetchedAt: new Date(OCCURRED + 2 * 3_600_000).toISOString(),
+    mintAuthorityRevoked: true, freezeAuthorityRevoked: true, liquidityUsd: 120
+  };
+  const later: MintFact = {
+    ...near, fetchedAt: new Date(OCCURRED + 7 * 86_400_000).toISOString(), liquidityUsd: 2_500
+  };
+  const history = new Map([[MINT, [near, later]]]);
+  // the merged 'latest' map deliberately holds the +7d survivor: nearest mode
+  // must ignore it and read the +2h entry-adjacent truth (120, below min).
+  const rows = await buildCohortRows([candidate()], { async candles() { return series; } },
+    DEFAULT_COHORT_OPTIONS, {
+      map: new Map<string, MintFact>([[MINT, later]]),
+      nowMs: Date.parse('2026-12-01T00:00:00.000Z'), maxAgeMs: 48 * 3_600_000,
+      selection: 'nearest', history
+    });
+  assert.equal(rows[0].features.liquidityUsd, 120);
+  assert.equal(rows[0].features.mintAuthorityRevoked, true);
+  // with ONLY the week-later snapshot available, nearest refuses to borrow it
+  const farRows = await buildCohortRows([candidate()], { async candles() { return series; } },
+    DEFAULT_COHORT_OPTIONS, {
+      map: new Map<string, MintFact>([[MINT, later]]),
+      nowMs: Date.parse('2026-12-01T00:00:00.000Z'), maxAgeMs: 48 * 3_600_000,
+      selection: 'nearest', history: new Map([[MINT, [later]]])
+    });
+  assert.equal(farRows[0].features.liquidityUsd, null);
+  assert.equal(farRows[0].features.mintAuthorityRevoked, null);
+});
+
 test('liquidity baseline rules filter cohorts on sidecar facts only', () => {
   const rows = [
     mk({ h24: 10, resolved: true, liquidityUsd: 2_500, revoked: true, freezeRevoked: true }),
