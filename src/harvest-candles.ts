@@ -21,6 +21,7 @@ export type HarvestArgs = Readonly<{
   minPoolAgeHours: number;
   missingRecheckHours: number;
   deadlineMinutes: number;
+  priority: 'oldest' | 'recent';
   dryRun: boolean;
 }>;
 
@@ -38,6 +39,7 @@ export function parseHarvestArgs(argv: readonly string[]): HarvestArgs {
   let minPoolAgeHours = 24;
   let missingRecheckHours = 24;
   let deadlineMinutes = 0;
+  let priority: 'oldest' | 'recent' = 'oldest';
   let dryRun = false;
 
   for (let index = 0; index < argv.length; index++) {
@@ -60,6 +62,11 @@ export function parseHarvestArgs(argv: readonly string[]): HarvestArgs {
     else if (argument === '--min-pool-age-hours') minPoolAgeHours = Number(value(argument));
     else if (argument === '--missing-recheck-hours') missingRecheckHours = Number(value(argument));
     else if (argument === '--deadline-minutes') deadlineMinutes = Number(value(argument));
+    else if (argument === '--priority') {
+      const given = value(argument);
+      if (given !== 'oldest' && given !== 'recent') throw new Error('Invalid --priority value');
+      priority = given;
+    }
     else if (argument === '--dry-run') dryRun = true;
     else throw new Error(`Unknown argument ${argument}`);
   }
@@ -79,7 +86,7 @@ export function parseHarvestArgs(argv: readonly string[]): HarvestArgs {
   return {
     journalPath, candlesDir, timeframe, aggregate, requestsPerMinute, pageLimit,
     maxPages, windowDays, maxPools, refreshHours, minPoolAgeHours, missingRecheckHours,
-    deadlineMinutes, dryRun
+    deadlineMinutes, priority, dryRun
   };
 }
 
@@ -99,7 +106,7 @@ export async function runHarvest(args: HarvestArgs): Promise<HarvestCounts> {
   const text = await readFile(args.journalPath, 'utf8');
   const lines = text.split('\n').filter((line) => line.trim().length > 0);
   const candidates = candidatesFromJournal(lines);
-  let windows = windowsFromCandidates(candidates, args.windowDays * 86_400_000);
+  let windows = windowsFromCandidates(candidates, args.windowDays * 86_400_000, args.priority);
   if (args.maxPools > 0 && windows.length > args.maxPools) {
     windows = windows.slice(0, args.maxPools);
   }
@@ -107,7 +114,7 @@ export async function runHarvest(args: HarvestArgs): Promise<HarvestCounts> {
     mode: 'harvest-start', candidates: candidates.length, pools: windows.length,
     timeframe: args.timeframe, aggregate: args.aggregate,
     requestsPerMinute: args.requestsPerMinute, deadlineMinutes: args.deadlineMinutes,
-    dryRun: args.dryRun, safety: safety()
+    priority: args.priority, dryRun: args.dryRun, safety: safety()
   });
   if (args.dryRun) {
     const preview = windows.slice(0, 20);

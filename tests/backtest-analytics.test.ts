@@ -65,6 +65,21 @@ test('trade analytics: profit factor, expectancy, resolved vs early-exit split',
   assert.equal(stats.profitFactor, 3); // grossWin 45 / grossLoss 15
   assert.equal(stats.expectancyUsd, 7.5);
   assert.equal(stats.avgHoldMs, 3_500);
+  // no trade exceeds the clamp here, so winsorized mirrors the raw math
+  assert.equal(stats.winsorizedAvgReturnPct, 7.5); // (10+30-15+5)/4
+  assert.equal(stats.profitFactorWinsorized, 3);
+});
+
+test('winsorized grid metrics tame the sub-sen print that corrupts raw mean/PF', () => {
+  const stats = analyzeTrades([
+    trade({ exitReason: 'TARGET', returnPct: 700_000, pnlUsd: 70_000 }),   // one absurd print
+    trade({ exitReason: 'TARGET', returnPct: 10, pnlUsd: 1 }),
+    trade({ exitReason: 'STOP', returnPct: -100, pnlUsd: -1 }),
+    trade({ exitReason: 'STOP', returnPct: -100, pnlUsd: -1 })
+  ]);
+  assert.ok(stats.profitFactor !== null && stats.profitFactor > 35_000); // raw PF swamped by the print
+  assert.equal(stats.profitFactorWinsorized, 5.05); // clamped (1000+10)/(|-100|+|-100|)
+  assert.equal(stats.winsorizedAvgReturnPct, 202.5); // (1000+10-100-100)/4
 });
 
 test('profit factor is null when there are no losing trades (Infinity is not JSON-safe)', () => {

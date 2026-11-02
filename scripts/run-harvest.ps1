@@ -13,6 +13,10 @@ param(
   # harvest is idempotent, so an early stop simply resumes tomorrow.
   [ValidateRange(0, 1440)]
   [int]$DeadlineMinutes = 150,
+  # 'recent' harvests newest cohorts first (fills candle gaps the oldest-first
+  # backfill never reaches); leave empty for the scheduled default.
+  [ValidateSet('', 'oldest', 'recent')]
+  [string]$Priority = '',
   [switch]$DryRun
 )
 
@@ -52,6 +56,7 @@ try {
     '--requests-per-minute', $RequestsPerMinute,
     '--deadline-minutes', $DeadlineMinutes
   )
+  if ($Priority) { $arguments += @('--priority', $Priority) }
   if ($DryRun) { $arguments += '--dry-run' }
   & node @arguments 2>&1 | Tee-Object -FilePath $logPath -Append
   $exitCode = $LASTEXITCODE

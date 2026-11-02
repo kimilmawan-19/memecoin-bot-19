@@ -376,6 +376,9 @@ test('harvest and backtest CLI argument parsing stays strict', () => {
   assert.equal(defaults.deadlineMinutes, 0);
   assert.equal(parseHarvestArgs(['--deadline-minutes', '150']).deadlineMinutes, 150);
   assert.throws(() => parseHarvestArgs(['--deadline-minutes', '1441']), /Invalid harvest arguments/);
+  assert.equal(defaults.priority, 'oldest');
+  assert.equal(parseHarvestArgs(['--priority', 'recent']).priority, 'recent');
+  assert.throws(() => parseHarvestArgs(['--priority', 'newest']), /Invalid --priority value/);
   assert.throws(() => parseHarvestArgs(['--aggregate', '7']), /Invalid harvest arguments/);
   assert.throws(() => parseHarvestArgs(['--requests-per-minute', '31']), /Invalid harvest arguments/);
   assert.throws(() => parseHarvestArgs(['--nope']), /Unknown argument/);
@@ -408,4 +411,16 @@ test('harvest stops at its wall-clock deadline before requesting anything', asyn
     assert.equal(logs[0].mode, 'harvest-deadline');
     assert.equal(logs[0].stoppedBeforePool, POOL);
   });
+});
+
+test('windowsFromCandidates recent priority flips cohort order without touching coverage', () => {
+  const day = 86_400_000;
+  const oldPool = { mint: MINT, pool: POOL, sourceId: 'pumpfun', kind: 'PUMPSWAP_MIGRATED' as const, occurredAtMs: T0 - 10 * day };
+  const midPool = { mint: MINT, pool: POOL_B, sourceId: 'pumpfun', kind: 'PUMPSWAP_MIGRATED' as const, occurredAtMs: T0 - 5 * day };
+  const base = windowsFromCandidates([oldPool, midPool], 7 * day);
+  assert.equal(base[0].pool, POOL, 'default stays oldest-first for the backfill path');
+  const recent = windowsFromCandidates([oldPool, midPool], 7 * day, 'recent');
+  assert.deepEqual(recent.map((w) => w.pool), [POOL_B, POOL]);
+  // same windows, same until-horizon — only the queue order changed
+  assert.deepEqual(recent.map((w) => w.untilMs).sort(), base.map((w) => w.untilMs).sort());
 });

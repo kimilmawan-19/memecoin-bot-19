@@ -24,6 +24,12 @@ export type TradeAnalytics = Readonly<{
   avgLossPct: number;
   // null means undefined (no losing trades); Infinity is not JSON-safe.
   profitFactor: number | null;
+  // Same two metrics with every trade return clamped to [-100%, +1000%] —
+  // the convention docs/backtest-data-sources.md mandates, because one
+  // sub-sen print turns the raw mean/PF into noise (evaluate.ts does the
+  // identical clamp for cohort rules; grid rows must not tempt raw reads).
+  winsorizedAvgReturnPct: number;
+  profitFactorWinsorized: number | null;
   expectancyUsd: number;
   avgHoldMs: number;
 }>;
@@ -85,6 +91,12 @@ export function analyzeTrades(results: readonly CandidateResult[]): TradeAnalyti
   const holds = trades
     .map((r) => r.holdMs)
     .filter((ms): ms is number => ms !== null);
+  // Clamp per-trade returns to [-100%, +1000%] (evaluate.ts convention).
+  // Position sizing is flat USD here, so return-space clamping is the direct
+  // analogue of the cohort-rule winsorization.
+  const clamped = trades.map((r) => Math.min(Math.max(r.returnPct as number, -100), 1_000));
+  const clampedWin = clamped.filter((value) => value > 0).reduce((sum, value) => sum + value, 0);
+  const clampedLoss = Math.abs(clamped.filter((value) => value <= 0).reduce((sum, value) => sum + value, 0));
   return {
     trades: trades.length,
     resolvedTrades: trades.filter((r) => r.exitReason !== 'DATA_END').length,
@@ -94,6 +106,8 @@ export function analyzeTrades(results: readonly CandidateResult[]): TradeAnalyti
     avgLossPct: losses.length === 0 ? 0
       : losses.reduce((sum, r) => sum + (r.returnPct as number), 0) / losses.length,
     profitFactor: losses.length === 0 ? null : grossWin / grossLoss,
+    winsorizedAvgReturnPct: clamped.length === 0 ? 0 : clamped.reduce((sum, value) => sum + value, 0) / clamped.length,
+    profitFactorWinsorized: clampedLoss === 0 ? null : clampedWin / clampedLoss,
     expectancyUsd: trades.length === 0 ? 0 : (grossWin - grossLoss) / trades.length,
     avgHoldMs: holds.length === 0 ? 0 : holds.reduce((sum, ms) => sum + ms, 0) / holds.length
   };

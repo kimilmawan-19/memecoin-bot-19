@@ -11,9 +11,14 @@ export type PoolWindow = Readonly<{
 // One harvest window per pool, anchored at the earliest in-scope event and
 // extended by the backtest horizon. Pre-graduation windows are not requested:
 // there is no pool before graduation (see docs/backtest-data-sources.md).
+// order: 'oldest' (default, two-pass backfill) or 'recent' — newest cohorts
+// first. Without 'recent', the open-tail cohorts behind ~1,900 covered old
+// pools starve every deadline-bounded run (Nov 2: zero candles for the
+// nearest-facts cohorts, grid sim=0).
 export function windowsFromCandidates(
   candidates: readonly BacktestCandidate[],
-  horizonMs: number
+  horizonMs: number,
+  order: 'oldest' | 'recent' = 'oldest'
 ): PoolWindow[] {
   if (!Number.isSafeInteger(horizonMs) || horizonMs < 1) throw new Error('Invalid harvest horizon');
   const earliestByPool = new Map<string, number>();
@@ -25,7 +30,8 @@ export function windowsFromCandidates(
   }
   return [...earliestByPool.entries()]
     .map(([pool, sinceMs]) => ({ pool, sinceMs, untilMs: sinceMs + horizonMs }))
-    .sort((a, b) => a.sinceMs - b.sinceMs || (a.pool < b.pool ? -1 : a.pool > b.pool ? 1 : 0));
+    .sort((a, b) => (order === 'recent' ? b.sinceMs - a.sinceMs : a.sinceMs - b.sinceMs)
+      || (a.pool < b.pool ? -1 : a.pool > b.pool ? 1 : 0));
 }
 
 export type HarvestOptions = Readonly<{
