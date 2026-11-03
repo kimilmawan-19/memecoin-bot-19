@@ -14,6 +14,12 @@ if [ ! -d "$XDG_RUNTIME_DIR" ]; then
   sleep 2
 fi
 [ -d "$XDG_RUNTIME_DIR" ] || { echo "XDG_RUNTIME_DIR still missing - abort"; exit 1; }
+# linger ALWAYS on, even when a session already created /run/user: without it
+# the user manager (and every memecoin unit) dies when the last SSH session
+# closes, and does not come back after reboot. Nov 3 cut-over caught exactly
+# this because the first enable-linger line never executed (PS parse abort).
+sudo loginctl enable-linger "$(id -un)"
+echo "linger now: $(loginctl show-user "$(id -un)" | grep -i '^Linger')"
 
 mkdir -p "$UNIT_DIR" "$HOME/.config/memecoin-bot"
 if [ ! -f "$HOME/.config/memecoin-bot/helius.env" ]; then
