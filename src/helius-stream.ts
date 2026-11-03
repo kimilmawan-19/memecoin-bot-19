@@ -268,9 +268,6 @@ async function main(): Promise<void> {
         scheduleAudit(auditIntervalMs);
       }, delayMs);
     };
-    scheduleAudit(initialAuditDelayMs(
-      auditIntervalMs, await readAuditStateMs(auditStatePath), Date.now()
-    ));
 
     let statusTimer: ReturnType<typeof setInterval> | null = null;
     try {
@@ -284,6 +281,14 @@ async function main(): Promise<void> {
         dailyCreditCap: args.dailyCreditCap,
         safety: safety()
       });
+      // Seed the audit timer only AFTER the session started successfully:
+      // booting over an overnight gap (Nov 3 iter33) the old +60s floor fired
+      // mid-startup where auditRecent() silently no-ops, and the +3h chain
+      // then outran the session's life. A ready session audits within a
+      // minute when the wall clock says it is overdue (proven by iter34).
+      scheduleAudit(initialAuditDelayMs(
+        auditIntervalMs, await readAuditStateMs(auditStatePath), Date.now()
+      ));
       statusTimer = setInterval(() => {
         writeOutput({
           mode: 'stream-status',
