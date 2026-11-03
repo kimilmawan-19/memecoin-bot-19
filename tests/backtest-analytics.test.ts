@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { Candle } from '../src/backtest/candles.ts';
 import {
-  analyzeTrades, buildEquityCurve, memoizeProvider, runPolicyGrid,
+  analyzeTrades, buildEquityCurve, dayBreakdown, memoizeProvider, runPolicyGrid,
   DEFAULT_POLICY_GRID, type LabeledPolicy
 } from '../src/backtest/analytics.ts';
 import {
@@ -90,6 +90,47 @@ test('profit factor is null when there are no losing trades (Infinity is not JSO
   assert.equal(empty.trades, 0);
   assert.equal(empty.profitFactor, null);
   assert.equal(empty.expectancyUsd, 0);
+});
+
+test('dayBreakdown routes unknown mints and clamps winsorized per-day metrics', () => {
+  const rows = dayBreakdown([
+    trade({ mint: MINT, returnPct: 1_500, pnlUsd: 15 }),
+    trade({ mint: MINT, returnPct: -50, pnlUsd: -5 }),
+    trade({ mint: MINT, returnPct: 10, pnlUsd: 1 }),
+    trade({ mint: 'UnknownMint1111111111111111111111111111', returnPct: -120, pnlUsd: -2 })
+  ], new Map([[MINT, '2026-10-20']]));
+  assert.deepEqual(rows.map((r) => r.day), ['2026-10-20', 'unknown']);
+  const day = rows[0];
+  assert.equal(day.trades, 3);
+  assert.equal(day.winRate, 2 / 3);
+  assert.equal(day.medianReturnPct, 10);
+  assert.equal(day.winsorizedAvgReturnPct, (1_000 - 50 + 10) / 3); // 1500 clamped to 1000
+  assert.equal(day.profitFactorWinsorized, 1_010 / 50);
+  assert.equal(day.totalPnlUsd, 11);
+  assert.equal(rows[1].profitFactorWinsorized, 0); // loss-only day -> 0, not null
+});
+
+test('grid rows break trades down by cohort occurrence day', async () => {
+  const MINT2 = 'CZp6F9oXxyW1eHZUWPJvVm6awxYhgUrrhbCRa9ZKpump';
+  const cand2: BacktestCandidate = {
+    mint: MINT2, pool: MINT2, sourceId: 'pumpfun', kind: 'PUMPSWAP_MIGRATED', occurredAtMs: T0 + 86_400_000
+  };
+  // hourly candles rising steadily — both candidates end positive at max-hold
+  const up = series(50, 3_600_000, (i) => {
+    const p = 1 + i * 0.01;
+    return { o: p, h: p * 1.001, l: p * 0.999, c: p };
+  });
+  const rows = await runPolicyGrid([candidate, cand2], { async candles() { return up; } }, DEFAULT_CONFIG, [
+    { label: 'wide-24h', stopLossFraction: 0.5, takeProfitFraction: 0.5, maxHoldMs: 24 * 3_600_000 }
+  ]);
+  const byDay = rows[0].byDay;
+  assert.deepEqual(byDay.map((d) => d.day), ['2026-10-20', '2026-10-21']);
+  for (const d of byDay) {
+    assert.equal(d.trades, 1);
+    assert.equal(d.winRate, 1);
+    assert.equal(d.profitFactorWinsorized, null); // no losing trades that day
+    assert.ok(d.medianReturnPct > 0);
+  }
 });
 
 test('replay now exposes per-trade entry and exit timestamps', async () => {

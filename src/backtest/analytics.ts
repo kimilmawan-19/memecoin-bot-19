@@ -47,7 +47,56 @@ export type PolicyGridRow = Readonly<{
   summary: BacktestSummary;
   analytics: TradeAnalytics;
   equity: EquityCurve;
+  // Walk-forward consistency: per occurrence-UTC-day metrics for the SAME
+  // policy. An edge that lives only in one cohort day is luck, not signal —
+  // this table is the gate before any threshold/portfolio decision.
+  byDay: readonly PolicyDayMetrics[];
 }>;
+
+export type PolicyDayMetrics = Readonly<{
+  day: string;
+  trades: number;
+  winRate: number;
+  medianReturnPct: number;
+  winsorizedAvgReturnPct: number;
+  profitFactorWinsorized: number | null;
+  totalPnlUsd: number;
+}>;
+
+// Group resolved trades by the candidate's occurrence day. Mints missing
+// from the day map (cannot happen via runPolicyGrid, but the function is
+// exported and must not guess) land in an explicit 'unknown' bucket.
+export function dayBreakdown(
+  results: readonly CandidateResult[],
+  dayOfMint: ReadonlyMap<string, string>
+): PolicyDayMetrics[] {
+  const trades = results.filter((r) => r.returnPct !== null && r.pnlUsd !== null);
+  const byDay = new Map<string, CandidateResult[]>();
+  for (const t of trades) {
+    const day = dayOfMint.get(t.mint) ?? 'unknown';
+    let list = byDay.get(day);
+    if (!list) { list = []; byDay.set(day, list); }
+    list.push(t);
+  }
+  const rows: PolicyDayMetrics[] = [];
+  for (const [day, list] of [...byDay.entries()].sort((a, b) => (a[0] < b[0] ? -1 : 1))) {
+    const returns = list.map((r) => r.returnPct as number).sort((a, b) => a - b);
+    const wins = returns.filter((v) => v > 0).length;
+    const clamped = returns.map((v) => Math.min(Math.max(v, -100), 1_000));
+    const clampedWin = clamped.filter((v) => v > 0).reduce((s, v) => s + v, 0);
+    const clampedLoss = Math.abs(clamped.filter((v) => v <= 0).reduce((s, v) => s + v, 0));
+    rows.push({
+      day,
+      trades: list.length,
+      winRate: wins / list.length,
+      medianReturnPct: returns[Math.floor(returns.length / 2)],
+      winsorizedAvgReturnPct: clamped.reduce((s, v) => s + v, 0) / clamped.length,
+      profitFactorWinsorized: clampedLoss === 0 ? null : clampedWin / clampedLoss,
+      totalPnlUsd: list.reduce((s, r) => s + (r.pnlUsd as number), 0)
+    });
+  }
+  return rows;
+}
 
 const HOUR = 3_600_000;
 
@@ -141,6 +190,8 @@ export async function runPolicyGrid(
     throw new Error('Invalid policy grid');
   }
   const memo = memoizeProvider(provider);
+  const dayOfMint = new Map(candidates.map((c) =>
+    [c.mint, new Date(c.occurredAtMs).toISOString().slice(0, 10)]));
   const rows: PolicyGridRow[] = [];
   for (const policy of policies) {
     const config: BacktestConfig = {
@@ -155,7 +206,8 @@ export async function runPolicyGrid(
       policy,
       summary,
       analytics: analyzeTrades(results),
-      equity: buildEquityCurve(results)
+      equity: buildEquityCurve(results),
+      byDay: dayBreakdown(results, dayOfMint)
     });
   }
   return rows;
