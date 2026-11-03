@@ -145,9 +145,9 @@ export async function runPaperReplay(args: ReplayArgs): Promise<void> {
     const { gate, rows } = await replayPaperGrid(journalLines, store.provider(), args.config, facts, options,
       runPolicyGrid, history);
     emit({ mode: 'replay-gate', gate, safety: safety() });
-    for (const row of rows as readonly { label?: string; policy?: unknown; summary?: unknown; analytics?: unknown }[]) {
+    for (const row of rows as readonly { label?: string; policy?: unknown; summary?: unknown; analytics?: unknown; byDay?: unknown }[]) {
       emit({ mode: 'replay-grid-row', label: row.label, policy: row.policy, summary: row.summary,
-        analytics: row.analytics });
+        analytics: row.analytics, byDay: row.byDay });
     }
   } else {
     const result = await replayPaper(journalLines, store.provider(), args.config, facts, options, history);
