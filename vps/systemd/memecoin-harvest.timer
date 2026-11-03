@@ -1,0 +1,9 @@
+[Unit]
+Description=07:15 WIB daily candle harvest
+
+[Timer]
+OnCalendar=*-*-* 07:15:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target

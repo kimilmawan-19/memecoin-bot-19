@@ -1,0 +1,39 @@
+# VPS runtime (Linux port of the Windows layer)
+
+Batas kerja yang TIDAK boleh dilanggar (aturan user, 3 Nov 2026): folder ini dan
+unit systemd `memecoin-*` saja yang boleh disentuh di VPS. **Jangan pernah**
+menyentuh `/home/ubuntu/meridian*`, `~/.pm2` (app user dikelola PM2), node sistem
+v20, sshd, atau file apa pun di luar `memecoin-bot*`, `runtime/node24`,
+`~/.config/systemd/user/memecoin-*`, `~/.config/memecoin-bot/`,
+`~/memecoin-bot-backups`.
+
+## Pemetaan Windows -> Linux
+| Windows | Linux |
+|---|---|
+| Task Scheduler watchdog 15 menit + loop ps1 | `memecoin-bot.service` (Restart=always, RestartSec=60) + `vps/run-loop.sh` |
+| ensure-stream-loop marker gate | `run-loop.sh` internal wait-loop (semantics sama: credit-cap/max-restarts auto-expire UTC, lainnya butuh manusia) |
+| run-harvest.ps1 (07:15) | `memecoin-harvest.{service,timer}` + `vps/run-harvest.sh` (deadline 150m bawaan) |
+| run-refresh-facts.ps1 (07:45) | `memecoin-facts.{service,timer}` + `vps/run-facts.sh` (max 400 mint, urgent-first) |
+| backup-data.ps1 (07:05) | `memecoin-backup.{service,timer}` + `vps/backup-data.sh` (staging, journal cut-at-newline, gate integritas, retensi 14) |
+| DPAPI cache API key | `~/.config/memecoin-bot/helius.env` (mode 600, diisi USER sendiri; nilai tidak pernah lewat log/script) |
+| OneDrive fallback-log | tidak diperlukan di ext4 |
+
+## Operasi
+```bash
+export XDG_RUNTIME_DIR=/run/user/$(id -u)
+systemctl --user status|start|stop memecoin-bot.service
+journalctl --user -u memecoin-bot.service -f            # supervisor console
+less ~/memecoin-bot/data/stream-loop/stream-loop-<utc>-iter<N>.log   # per-iterasi
+systemctl --user list-timers | grep memecoin
+systemctl --user start memecoin-harvest.service          # manual run (Priority recent:)
+HARVEST_PRIORITY=recent ~/memecoin-bot/vps/run-harvest.sh  # override via env
+```
+Timer `Persistent=true` = padanan StartWhenAvailable (catch-up setelah downtime).
+
+## Cut-over rule (satu runtime!)
+Laptop TIDAK BOLEH menjalankan stream/harvest/facts bersamaan dengan VPS —
+dua-duanya menulis checkpoint/cursor sendiri dan akan bercabang (journal & kredit
+dobel). Prosedur: matikan 4 task scheduler laptop (uninstall-scheduler atau
+Disable-ScheduledTask) -> copy data final -> install.sh -> start bot -> pantau.
+Rollback: matikan unit VPS, nyalakan kembali task laptop (checkpoint terakhir ada
+di kedua mesin lewat rsync).

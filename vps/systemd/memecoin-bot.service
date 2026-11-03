@@ -1,0 +1,18 @@
+[Unit]
+Description=Memecoin read-only discovery stream loop (systemd supervisor; port of Windows loop+watchdog)
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=600
+StartLimitBurst=10
+
+[Service]
+Type=simple
+WorkingDirectory=/home/ubuntu/memecoin-bot
+ExecStart=/usr/bin/bash /home/ubuntu/memecoin-bot/vps/run-loop.sh
+Restart=always
+RestartSec=60
+MemoryMax=768M
+EnvironmentFile=-/home/ubuntu/.config/memecoin-bot/helius.env
+
+[Install]
+WantedBy=default.target

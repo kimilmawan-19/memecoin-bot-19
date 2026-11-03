@@ -1,0 +1,9 @@
+[Unit]
+Description=07:05 WIB daily data snapshot
+
+[Timer]
+OnCalendar=*-*-* 07:05:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target

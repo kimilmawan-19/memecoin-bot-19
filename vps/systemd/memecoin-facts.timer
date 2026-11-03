@@ -1,0 +1,9 @@
+[Unit]
+Description=07:45 WIB daily mint-facts refresh
+
+[Timer]
+OnCalendar=*-*-* 07:45:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target

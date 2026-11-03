@@ -1,0 +1,9 @@
+[Unit]
+Description=Daily mint-facts sidecar refresh - public RPC + GeckoTerminal only
+
+[Service]
+Type=oneshot
+WorkingDirectory=/home/ubuntu/memecoin-bot
+ExecStart=/usr/bin/bash /home/ubuntu/memecoin-bot/vps/run-facts.sh
+TimeoutStartSec=7200
+MemoryMax=512M

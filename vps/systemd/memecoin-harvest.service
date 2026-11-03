@@ -1,0 +1,9 @@
+[Unit]
+Description=Daily candle harvest - public GeckoTerminal GETs only (idempotent)
+
+[Service]
+Type=oneshot
+WorkingDirectory=/home/ubuntu/memecoin-bot
+ExecStart=/usr/bin/bash /home/ubuntu/memecoin-bot/vps/run-harvest.sh
+TimeoutStartSec=10800
+MemoryMax=512M
