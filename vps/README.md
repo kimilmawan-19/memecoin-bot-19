@@ -18,6 +18,16 @@ v20, sshd, atau file apa pun di luar `memecoin-bot*`, `runtime/node24`,
 | DPAPI cache API key | `~/.config/memecoin-bot/helius.env` (mode 600, diisi USER sendiri; nilai tidak pernah lewat log/script) |
 | OneDrive fallback-log | tidak diperlukan di ext4 |
 
+## Arsitektur final (keputusan user 3 Nov)
+VPS = SATU-SATUNYA runtime (koleksi 24/7). Laptop = **hanya penghubung + developer**:
+4 task koleksi tetap DISABLED permanen (tetap ter-register sebagai rollback darurat;
+jangan di-enable selama VPS hidup), diganti satu task laptop baru:
+`MemecoinBot VPS Pull` (scripts/install-vps-pull.ps1, 08:15 WIB) yang menarik
+`~/memecoin-bot-backups/latest-data.tar.gz` (dibuat backup-data.sh tiap 07:05) ke
+`Documents\memecoin-bot-vps-backups\latest\` untuk replay/analisis lokal.
+Untuk replay memakai mirror: arahkan --journal-path/--candles-dir/--facts-path
+ke folder latest\ tersebut (data laptop per cut-over tetap ada utuh di repo data\).
+
 ## Operasi
 ```bash
 export XDG_RUNTIME_DIR=/run/user/$(id -u)

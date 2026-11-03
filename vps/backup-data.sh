@@ -57,3 +57,9 @@ for s in $(ls -d "$ROOT"/snapshot-* 2>/dev/null | sort -r); do
   count=$((count + 1))
   if [ "$count" -gt "$KEEP" ]; then rm -rf "$s"; echo "pruned: $s"; fi
 done
+
+# Etape-9 pull support: the snapshot we JUST made is a complete mirror
+# (journal cut-at-newline, checkpoint, ledger, sidecar, candles) — ship it
+# as ONE tarball so the laptop control box can scp one file per day.
+tar -czf "$ROOT/latest-data.tar.gz" -C "$final" .
+echo "live bundle: $ROOT/latest-data.tar.gz ($(du -h "$ROOT/latest-data.tar.gz" | cut -f1))"
