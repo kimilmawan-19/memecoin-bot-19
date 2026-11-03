@@ -40,8 +40,19 @@ HARVEST_PRIORITY=recent ~/memecoin-bot/vps/run-harvest.sh  # override via env
 ```
 Timer `Persistent=true` = padanan StartWhenAvailable (catch-up setelah downtime).
 
-## Cut-over rule (satu runtime!)
-Laptop TIDAK BOLEH menjalankan stream/harvest/facts bersamaan dengan VPS —
+## Checklist recovery VPS (jalankan berurutan saat port 22 hidup lagi)
+1. Health: `systemctl --user is-active memecoin-bot` — harus active; journal
+   `data/discovered-events.jsonl` tumbuh; checkpoint fresh; ledger hari roll
+   otomatis; accept-gap mencatat downtime (fail-closed, tidak perlu intervensi)
+2. Deploy `545b55a`+: push dari Documents ke remote `vps`, `git pull` di
+   `~/memecoin-bot`, lalu `bash -n vps/backup-data.sh && chmod 755 vps/*.sh`
+3. Laptop: `scripts/install-vps-pull.ps1` (register task pull 08:15) + jalankan
+   `scripts/pull-vps-data.ps1` manual sekali — mirror pertama ke
+   `Documents\memecoin-bot-vps-backups\latest\`
+4. Catat tanggal resume di `docs/rule-freeze.md` §G1 (window forward dimulai dari
+   kohort H+1 setelah resume), laporkan status.
+
+## Cut-over rule (satu runtime!)Laptop TIDAK BOLEH menjalankan stream/harvest/facts bersamaan dengan VPS —
 dua-duanya menulis checkpoint/cursor sendiri dan akan bercabang (journal & kredit
 dobel). Prosedur: matikan 4 task scheduler laptop (uninstall-scheduler atau
 Disable-ScheduledTask) -> copy data final -> install.sh -> start bot -> pantau.
