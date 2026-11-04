@@ -1,22 +1,25 @@
-# Laptop control-box pull (etape 9). Architecture decision 3 Nov: the VPS is
-# the ONLY runtime; the laptop is connector + developer. This task fetches the
-# VPS's daily one-file corpus mirror and unpacks it under
-# Documents\memecoin-bot-vps-backups\latest-<utc> (junction 'latest' repoints
-# atomically). It NEVER touches the repo data dir - no surprise overwrites.
-# scp is used (not rsync): one file per day, present on Windows by default.
+# The VPS's daily one-file corpus mirror, unpacked under a LOCAL (non-synced)
+# folder. MyDocuments on this machine resolves to a CORPORATE OneDrive
+# (D:\OneDrive - PT. Federal International Finance\...) - project data must
+# never land in work cloud storage, so the default is a plain user-profile
+# folder instead. Override with -Root if a different local disk is preferred.
 param(
   [string]$IdentityFile = '',
   [string]$VpsUser = 'ubuntu',
   [string]$VpsHost = '43.156.224.66',
   [string]$RemoteBundle = '/home/ubuntu/memecoin-bot-backups/latest-data.tar.gz',
   [string]$Root = '',
+  # Port non-22 dipakai saat jalur publik diblok dan operasi lewat relay
+  # bore/cloudflared (mis. -VpsPort 48177); default tetap ssh standar.
+  [ValidateRange(1, 65535)]
+  [int]$VpsPort = 22,
   [ValidateRange(2, 30)]
   [int]$Keep = 7
 )
 
 $ErrorActionPreference = 'Stop'
 if (-not $IdentityFile) { $IdentityFile = Join-Path $env:USERPROFILE '.ssh\memecoin_vps' }
-if (-not $Root) { $Root = Join-Path ([Environment]::GetFolderPath('MyDocuments')) 'memecoin-bot-vps-backups' }
+if (-not $Root) { $Root = Join-Path $env:USERPROFILE 'memecoin-bot-vps-backups' }
 if (-not (Test-Path $Root)) { New-Item -ItemType Directory -Path $Root | Out-Null }
 $logPath = Join-Path $Root 'pull.log'
 $stamp = [DateTime]::UtcNow.ToString('yyyyMMdd-HHmmss')
@@ -27,7 +30,7 @@ function Write-PullLog([string]$line) {
 }
 
 try {
-  & scp -i $IdentityFile -o BatchMode=yes -o ConnectTimeout=20 `
+  & scp -i $IdentityFile -o BatchMode=yes -o ConnectTimeout=20 -P $VpsPort `
     ('{0}@{1}:{2}' -f $VpsUser, $VpsHost, $RemoteBundle) $tmp 2>&1 | Out-Null
   if ($LASTEXITCODE -ne 0 -or -not (Test-Path $tmp)) {
     Write-PullLog "FAIL: scp exit=$LASTEXITCODE (VPS unreachable? bundle missing?)"

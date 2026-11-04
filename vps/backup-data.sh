@@ -12,7 +12,8 @@ KEEP="${KEEP:-14}"
 mkdir -p "$ROOT"
 
 FILES=(discovered-events.jsonl helius-credit-ledger.json
-  helius-discovery-cursors.json helius-discovery-cursors-stream.json)
+  helius-discovery-cursors.json helius-discovery-cursors-stream.json
+  mint-facts.jsonl)
 DIRS=(candles)
 
 stamp=$(date -u +%Y%m%d-%H%M%S)

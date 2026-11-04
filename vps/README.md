@@ -24,7 +24,9 @@ VPS = SATU-SATUNYA runtime (koleksi 24/7). Laptop = **hanya penghubung + develop
 jangan di-enable selama VPS hidup), diganti satu task laptop baru:
 `MemecoinBot VPS Pull` (scripts/install-vps-pull.ps1, 08:15 WIB) yang menarik
 `~/memecoin-bot-backups/latest-data.tar.gz` (dibuat backup-data.sh tiap 07:05) ke
-`Documents\memecoin-bot-vps-backups\latest\` untuk replay/analisis lokal.
+`%USERPROFILE%\memecoin-bot-vps-backups\latest\` untuk replay/analisis lokal.
+CATATAN: MyDocuments di laptop dev ter-redirect ke OneDrive KORPORAT, jadi default
+pull sengaja memakai folder lokal $env:USERPROFILE (bukan Documents).
 Untuk replay memakai mirror: arahkan --journal-path/--candles-dir/--facts-path
 ke folder latest\ tersebut (data laptop per cut-over tetap ada utuh di repo data\).
 
