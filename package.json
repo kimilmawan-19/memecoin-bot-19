@@ -18,6 +18,8 @@
     "burner:wallet": "node src/burner-wallet.ts",
     "telegram:test": "node src/telegram-test.ts",
     "shadow:trader": "node src/shadow-trader.ts",
+    "dust:swap": "node src/dust-swap.ts",
+    "live:trader": "node src/live-trader.ts",
     "test": "node --test tests/*.test.ts",
     "typecheck": "tsc -p tsconfig.json"
   },

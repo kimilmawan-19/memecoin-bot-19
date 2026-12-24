@@ -131,6 +131,7 @@ export type EntryNotificationData = Readonly<{
   openCount: number;
   maxConcurrent: number;
   walletPublicKey?: string | null;
+  txSignature?: string | null;
 }>;
 
 export type ExitNotificationData = Readonly<{
@@ -144,6 +145,7 @@ export type ExitNotificationData = Readonly<{
   cumulativePnlUsd: number;
   openCount: number;
   maxConcurrent: number;
+  txSignature?: string | null;
 }>;
 
 export function formatDuration(ms: number): string {
@@ -175,6 +177,10 @@ export function formatEntryMessage(data: EntryNotificationData): string {
     `<a href="${escapeHtml(gmgnToken)}">GMGN Chart</a>`,
     `<a href="${escapeHtml(solscanToken)}">Solscan</a>`
   ];
+  if (data.txSignature) {
+    const solscanTx = `https://solscan.io/tx/${encodeURIComponent(data.txSignature)}`;
+    links.push(`<a href="${escapeHtml(solscanTx)}">Tx</a>`);
+  }
   if (data.walletPublicKey) {
     const gmgnWallet = `https://gmgn.ai/sol/address/${encodeURIComponent(data.walletPublicKey)}`;
     links.push(`<a href="${escapeHtml(gmgnWallet)}">GMGN Wallet</a>`);
@@ -194,12 +200,17 @@ export function formatExitMessage(data: ExitNotificationData): string {
     : data.reason === 'STOP' || data.reason === 'RUG_NO_ROUTE' ? '🛑'
       : '⏱️';
   const gmgnToken = `https://gmgn.ai/sol/token/${encodeURIComponent(data.mint)}`;
+  const links = [`<a href="${escapeHtml(gmgnToken)}">GMGN Chart</a>`];
+  if (data.txSignature) {
+    const solscanTx = `https://solscan.io/tx/${encodeURIComponent(data.txSignature)}`;
+    links.push(`<a href="${escapeHtml(solscanTx)}">Tx</a>`);
+  }
   return [
     `${icon} <b>[${escapeHtml(data.mode)}] SELL (${escapeHtml(data.reason)})</b>`,
     `Mint: <code>${escapeHtml(data.mint)}</code>`,
     `PnL: <b>${escapeHtml(signedUsd(data.pnlUsd))} (${escapeHtml(signedPct(data.returnPct))})</b> | Hold: ${escapeHtml(formatDuration(data.holdMs))}`,
     `Today: ${escapeHtml(signedUsd(data.dailyPnlUsd))} | Total: <b>${escapeHtml(signedUsd(data.cumulativePnlUsd))}</b>`,
-    `Slots: <b>${data.openCount}/${data.maxConcurrent}</b> · <a href="${escapeHtml(gmgnToken)}">GMGN Chart</a>`
+    `Slots: <b>${data.openCount}/${data.maxConcurrent}</b> · ${links.join(' · ')}`
   ].join('\n');
 }
 

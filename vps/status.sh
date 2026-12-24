@@ -7,7 +7,7 @@ NODE="${MEMECOIN_NODE:-$HOME/runtime/node24/bin/node}"
 CFG_DIR="$HOME/.config/memecoin-bot"
 
 echo "=== SERVICES ==="
-for svc in memecoin-bot.service memecoin-shadow.service; do
+for svc in memecoin-bot.service memecoin-shadow.service memecoin-live.service; do
   st=$(systemctl --user is-active "$svc" 2>/dev/null || true)
   echo "  $svc: ${st:-not-installed}"
 done
@@ -55,4 +55,26 @@ if [ -f "$REPO/data/shadow-state.json" ]; then
   ' "$REPO/data/shadow-state.json"
 else
   echo "  shadow-state.json not created yet"
+fi
+
+echo "=== LIVE TRADER STATE ==="
+if [ -f "$REPO/data/live-state.json" ]; then
+  "$NODE" -e '
+    const s = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
+    const wr = s.stats.tradesTotal > 0 ? +((s.stats.winsTotal / s.stats.tradesTotal) * 100).toFixed(1) : 0;
+    console.log({
+      updatedAt: s.updatedAt,
+      openPositions: s.openPositions.length,
+      pendingPlus60s: s.pending.length,
+      unresolvedOrder: s.unresolvedOrder,
+      tradesTotal: s.stats.tradesTotal,
+      winPct: wr,
+      dailyPnlUsd: +s.stats.dailyPnlUsd.toFixed(2),
+      cumulativePnlUsd: +s.stats.cumulativePnlUsd.toFixed(2),
+      executionFailures: s.stats.executionFailures,
+      killSwitch: s.killSwitch.active ? s.killSwitch.reason : "off"
+    });
+  ' "$REPO/data/live-state.json"
+else
+  echo "  not started yet (micro-pilot standby)"
 fi

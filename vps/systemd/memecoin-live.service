@@ -1,0 +1,14 @@
+[Unit]
+Description=Memecoin LIVE micro-pilot trader (burner wallet only; explicit opt-in)
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/ubuntu/memecoin-bot
+ExecStart=/usr/bin/bash /home/ubuntu/memecoin-bot/vps/run-live.sh
+Restart=on-failure
+RestartSec=30
+MemoryMax=512M
+
+[Install]
+WantedBy=default.target
