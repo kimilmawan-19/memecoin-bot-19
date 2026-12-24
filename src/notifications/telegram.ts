@@ -365,8 +365,14 @@ export function buildExitKeyboard(data: ExitNotificationData): TelegramInlineKey
   return { inline_keyboard: [row1, row2] };
 }
 
-export function buildMenuKeyboard(activeView = 'menu'): TelegramInlineKeyboardMarkup {
+export function buildMenuKeyboard(
+  activeView = 'menu',
+  options: Readonly<{ paused?: boolean }> = {}
+): TelegramInlineKeyboardMarkup {
   const mark = (key: string, label: string): string => (activeView === key ? `• ${label}` : label);
+  const pauseBtn: TelegramInlineButton = options.paused
+    ? { text: '▶️ Resume Entry', callback_data: 'toggle_pause' }
+    : { text: '⏸ Pause Entry', callback_data: 'toggle_pause' };
   return {
     inline_keyboard: [
       [
@@ -378,7 +384,11 @@ export function buildMenuKeyboard(activeView = 'menu'): TelegramInlineKeyboardMa
         { text: mark('trades', '🧾 Trades'), callback_data: 'trades' }
       ],
       [
-        { text: mark('wallet', '👛 Wallet'), callback_data: 'wallet' },
+        { text: mark('eval', '🧪 Eval'), callback_data: 'eval' },
+        { text: mark('wallet', '👛 Wallet'), callback_data: 'wallet' }
+      ],
+      [
+        pauseBtn,
         { text: '🔄 Refresh', callback_data: activeView === 'menu' ? 'menu' : activeView }
       ]
     ]

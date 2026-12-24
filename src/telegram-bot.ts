@@ -1,4 +1,6 @@
-import { readFile } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { validSolanaAddress } from './core/address.ts';
 import { PublicRpcClient } from './providers/solana/public-rpc.ts';
@@ -9,15 +11,18 @@ import {
   createTelegramClientFromEnv, type TelegramNotifier, type TelegramUpdate
 } from './notifications/telegram.ts';
 import {
-  DASHBOARD_COMMANDS, renderDashboardView, resolveCallbackView, resolveCommandView,
-  type DashboardSnapshot, type DiscoveryCheckpointSnapshot
+  DASHBOARD_COMMANDS, DEFAULT_WATCHDOG_CONFIG, evaluateWatchdogAlerts,
+  renderDailyDigest, renderDashboardView, resolveCallbackView, resolveCommandView,
+  resolveControlAction, shouldSendDailyDigest,
+  type DashboardSnapshot, type DiscoveryCheckpointSnapshot, type WatchdogState
 } from './notifications/telegram-dashboard.ts';
 
 const defaultShadowStatePath = fileURLToPath(new URL('../data/shadow-state.json', import.meta.url));
 const defaultShadowTradesPath = fileURLToPath(new URL('../data/shadow-trades.jsonl', import.meta.url));
 const defaultLiveStatePath = fileURLToPath(new URL('../data/live-state.json', import.meta.url));
 const defaultLiveTradesPath = fileURLToPath(new URL('../data/live-trades.jsonl', import.meta.url));
-const defaultCheckpointPath = fileURLToPath(new URL('../data/discovery-checkpoint.json', import.meta.url));
+const defaultCheckpointPath = fileURLToPath(new URL('../data/helius-discovery-cursors-stream.json', import.meta.url));
+const defaultPauseFlagPath = fileURLToPath(new URL('../data/pause-entries.flag', import.meta.url));
 const DEFAULT_PUBLIC_RPC = 'https://api.mainnet-beta.solana.com';
 const MAX_JSONL_BYTES = 2 * 1024 * 1024;
 
@@ -27,6 +32,7 @@ type CliArgs = Readonly<{
   liveStatePath: string;
   liveTradesPath: string;
   checkpointPath: string;
+  pauseFlagPath: string;
   rpcUrl: string;
   walletPublicKey: string | null;
   welcome: boolean;
@@ -38,6 +44,7 @@ function parseArgs(argv: readonly string[]): CliArgs {
   let liveStatePath = defaultLiveStatePath;
   let liveTradesPath = defaultLiveTradesPath;
   let checkpointPath = defaultCheckpointPath;
+  let pauseFlagPath = defaultPauseFlagPath;
   let rpcUrl = DEFAULT_PUBLIC_RPC;
   let walletPublicKey = process.env.BURNER_PUBLIC_KEY?.trim() || null;
   let welcome = true;
@@ -52,6 +59,7 @@ function parseArgs(argv: readonly string[]): CliArgs {
     else if (arg === '--live-state-path') liveStatePath = next;
     else if (arg === '--live-trades-path') liveTradesPath = next;
     else if (arg === '--checkpoint-path') checkpointPath = next;
+    else if (arg === '--pause-flag-path') pauseFlagPath = next;
     else if (arg === '--rpc-url') rpcUrl = next;
     else if (arg === '--wallet-pubkey') walletPublicKey = next;
     else throw new Error(`Unknown argument: ${arg}`);
@@ -61,7 +69,7 @@ function parseArgs(argv: readonly string[]): CliArgs {
   }
   return {
     shadowStatePath, shadowTradesPath, liveStatePath, liveTradesPath,
-    checkpointPath, rpcUrl, walletPublicKey, welcome
+    checkpointPath, pauseFlagPath, rpcUrl, walletPublicKey, welcome
   };
 }
 
@@ -104,6 +112,7 @@ function writeJsonLine(payload: Record<string, unknown>): void {
 export type BotHandlerDeps = Readonly<{
   tg: TelegramNotifier;
   loadSnapshot: (includeWallet: boolean) => Promise<DashboardSnapshot>;
+  setPaused?: (paused: boolean) => Promise<void>;
   now?: () => number;
   onLog?: (event: Record<string, unknown>) => void;
 }>;
@@ -121,6 +130,31 @@ export async function handleTelegramUpdate(
     if (chatId !== deps.tg.chatId || !cb.message) {
       deps.onLog?.({ mode: 'tg-bot-ignored', kind: 'callback_query' });
       return false;
+    }
+    const control = resolveControlAction('callback', cb.data);
+    if (control === 'toggle_pause') {
+      if (!deps.setPaused) {
+        await deps.tg.answerCallbackQuery(cb.id, 'Kontrol pause tidak tersedia').catch(() => {});
+        return false;
+      }
+      const before = await deps.loadSnapshot(false);
+      const nextPaused = before.paused !== true;
+      await deps.setPaused(nextPaused);
+      await deps.tg.answerCallbackQuery(
+        cb.id,
+        nextPaused ? 'Entry dijeda (exit tetap aktif)' : 'Entry dilanjutkan'
+      ).catch(() => {});
+      const after = await deps.loadSnapshot(true);
+      const rendered = renderDashboardView('status', after, nowMs);
+      try {
+        await deps.tg.editMessageHtml(cb.message.message_id, rendered.html, {
+          replyMarkup: rendered.replyMarkup
+        });
+      } catch {
+        await deps.tg.sendHtml(rendered.html, { replyMarkup: rendered.replyMarkup }).catch(() => {});
+      }
+      deps.onLog?.({ mode: 'tg-bot-handled', kind: 'control', paused: nextPaused });
+      return true;
     }
     const view = resolveCallbackView(cb.data);
     if (!view) {
@@ -148,6 +182,17 @@ export async function handleTelegramUpdate(
       deps.onLog?.({ mode: 'tg-bot-ignored', kind: 'message' });
       return false;
     }
+    const control = resolveControlAction('command', msg.text);
+    if (control === 'pause' || control === 'resume') {
+      if (!deps.setPaused) return false;
+      const nextPaused = control === 'pause';
+      await deps.setPaused(nextPaused);
+      const snapshot = await deps.loadSnapshot(false);
+      const rendered = renderDashboardView('status', snapshot, nowMs);
+      await deps.tg.sendHtml(rendered.html, { replyMarkup: rendered.replyMarkup }).catch(() => {});
+      deps.onLog?.({ mode: 'tg-bot-handled', kind: 'command-control', paused: nextPaused });
+      return true;
+    }
     const view = resolveCommandView(msg.text);
     if (!view) return false;
     const snapshot = await deps.loadSnapshot(view === 'wallet' || view === 'menu');
@@ -171,6 +216,15 @@ async function main(): Promise<void> {
 
   let cachedSolBalance: { value: number; atMs: number } | null = null;
   let cachedSolPrice: { value: number; atMs: number } | null = null;
+
+  const setPaused = async (paused: boolean): Promise<void> => {
+    if (paused) {
+      await mkdir(dirname(args.pauseFlagPath), { recursive: true });
+      await writeFile(args.pauseFlagPath, `${new Date().toISOString()}\n`, { encoding: 'utf8', mode: 0o600 });
+    } else {
+      await rm(args.pauseFlagPath, { force: true });
+    }
+  };
 
   const loadSnapshot = async (includeWallet: boolean): Promise<DashboardSnapshot> => {
     const [discovery, shadowState, shadowTrades, liveState, liveTrades] = await Promise.all([
@@ -216,7 +270,8 @@ async function main(): Promise<void> {
       liveTrades,
       walletPublicKey: args.walletPublicKey,
       walletSolBalance,
-      solPriceUsd
+      solPriceUsd,
+      paused: existsSync(args.pauseFlagPath)
     };
   };
 
@@ -224,6 +279,7 @@ async function main(): Promise<void> {
   writeJsonLine({
     mode: 'tg-bot-ready',
     walletConfigured: Boolean(args.walletPublicKey),
+    paused: existsSync(args.pauseFlagPath),
     safety: { readOnly: true, signingEnabled: false, transactionsSubmitted: 0 }
   });
 
@@ -233,8 +289,45 @@ async function main(): Promise<void> {
     await tg.sendHtml(rendered.html, { replyMarkup: rendered.replyMarkup }).catch(() => {});
   }
 
+  let watchdogState: WatchdogState = {
+    staleAlertActive: false,
+    lowSolAlertActive: false,
+    lowSolLastSentAtMs: 0
+  };
+  let lastDigestWibDay: string | null = null;
+  let monitorBusy = false;
+
+  const monitorTimer = setInterval(() => {
+    if (monitorBusy) return;
+    monitorBusy = true;
+    void (async () => {
+      try {
+        const nowMs = Date.now();
+        const snap = await loadSnapshot(true);
+        const wd = evaluateWatchdogAlerts(snap, watchdogState, DEFAULT_WATCHDOG_CONFIG, nowMs);
+        watchdogState = wd.next;
+        for (const alertHtml of wd.alerts) {
+          await tg.sendHtml(alertHtml).catch(() => {});
+        }
+        const digestCheck = shouldSendDailyDigest(lastDigestWibDay, nowMs, 8);
+        if (digestCheck.send) {
+          lastDigestWibDay = digestCheck.wibDay;
+          const digest = renderDailyDigest(snap, nowMs);
+          await tg.sendHtml(digest.html, { replyMarkup: digest.replyMarkup }).catch(() => {});
+        }
+      } catch {
+        // non-fatal monitor tick
+      } finally {
+        monitorBusy = false;
+      }
+    })();
+  }, 60_000);
+
   const abortController = new AbortController();
-  const stop = (): void => { abortController.abort(); };
+  const stop = (): void => {
+    clearInterval(monitorTimer);
+    abortController.abort();
+  };
   process.once('SIGINT', stop);
   process.once('SIGTERM', stop);
 
@@ -251,6 +344,7 @@ async function main(): Promise<void> {
         await handleTelegramUpdate(update, {
           tg,
           loadSnapshot,
+          setPaused,
           onLog: writeJsonLine
         });
       }
@@ -263,6 +357,7 @@ async function main(): Promise<void> {
     }
   }
 
+  clearInterval(monitorTimer);
   writeJsonLine({ mode: 'tg-bot-stopped' });
 }
 

@@ -1,3 +1,4 @@
+import { existsSync } from 'node:fs';
 import { open, readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
@@ -22,6 +23,7 @@ import {
 const defaultJournalPath = fileURLToPath(new URL('../data/discovered-events.jsonl', import.meta.url));
 const defaultStatePath = fileURLToPath(new URL('../data/live-state.json', import.meta.url));
 const defaultTradesPath = fileURLToPath(new URL('../data/live-trades.jsonl', import.meta.url));
+const defaultPauseFlagPath = fileURLToPath(new URL('../data/pause-entries.flag', import.meta.url));
 const defaultWalletPath = join(homedir(), '.config', 'memecoin-bot', 'burner-wallet.json');
 const DEFAULT_PUBLIC_RPC = 'https://api.mainnet-beta.solana.com';
 
@@ -244,6 +246,7 @@ async function main(): Promise<void> {
     executor,
     rpc: txRpc,
     notifier,
+    isEntryPaused: () => existsSync(defaultPauseFlagPath),
     persistence: {
       saveState: (next) => writeLiveState(args.statePath, next),
       appendTrade: (trade) => appendLiveTrade(args.tradesPath, trade),
@@ -275,7 +278,9 @@ async function main(): Promise<void> {
       `Size: <b>$${config.positionUsd.toFixed(2)}</b> | Slots: <b>${config.maxConcurrent}</b> | Poll: <b>${args.pollSeconds}s</b>`,
       `Wallet: <code>${escapeHtml(signer.publicKey)}</code> (<b>${solBalance.toFixed(4)} SOL</b>)`,
       `Kill-switch: daily <code>-$${config.maxDailyLossUsd}</code> | total <code>-$${config.maxCumulativeLossUsd}</code>`
-    ].join('\n'), { replyMarkup: buildMenuKeyboard('menu') }).catch(() => {});
+    ].join('\n'), {
+      replyMarkup: buildMenuKeyboard('menu', { paused: existsSync(defaultPauseFlagPath) })
+    }).catch(() => {});
   }
 
   let stopping = false;

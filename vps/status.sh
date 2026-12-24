@@ -7,10 +7,20 @@ NODE="${MEMECOIN_NODE:-$HOME/runtime/node24/bin/node}"
 CFG_DIR="$HOME/.config/memecoin-bot"
 
 echo "=== SERVICES ==="
-for svc in memecoin-bot.service memecoin-shadow.service memecoin-live.service; do
+for svc in memecoin-bot.service memecoin-shadow.service memecoin-live.service memecoin-tg-bot.service; do
   st=$(systemctl --user is-active "$svc" 2>/dev/null || true)
   echo "  $svc: ${st:-not-installed}"
 done
+if [ -f "$REPO/data/pause-entries.flag" ]; then
+  echo "  entryPause: PAUSED"
+else
+  echo "  entryPause: active"
+fi
+if [ -s "$CFG_DIR/jupiter.env" ] && grep -q '^JUPITER_API_KEY=.' "$CFG_DIR/jupiter.env" 2>/dev/null; then
+  echo "  jupiterKeyConfigured: true"
+else
+  echo "  jupiterKeyConfigured: false"
+fi
 
 echo "=== BURNER WALLET (PUBLIC VIEW ONLY) ==="
 if [ -f "$CFG_DIR/burner-wallet.json" ]; then

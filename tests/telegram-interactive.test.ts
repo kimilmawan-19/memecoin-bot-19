@@ -4,10 +4,15 @@ import {
   buildEntryKeyboard, buildExitKeyboard, buildMenuKeyboard, TelegramNotifier
 } from '../src/notifications/telegram.ts';
 import {
-  renderDashboardView, resolveCallbackView, resolveCommandView, type DashboardSnapshot
+  DEFAULT_WATCHDOG_CONFIG, evaluateWatchdogAlerts, renderDailyDigest,
+  renderDashboardView, resolveCallbackView, resolveCommandView, resolveControlAction,
+  shouldSendDailyDigest, type DashboardSnapshot
 } from '../src/notifications/telegram-dashboard.ts';
 import { handleTelegramUpdate } from '../src/telegram-bot.ts';
-import { initialShadowState } from '../src/shadow/engine.ts';
+import {
+  DEFAULT_SHADOW_CONFIG, initialShadowState, ShadowTraderEngine
+} from '../src/shadow/engine.ts';
+import { WSOL_MINT } from '../src/providers/jupiter/swap-v2.ts';
 
 const TEST_TOKEN = '123456789:ABCDEFGHijklmnopqrstuvwxyz_12345';
 const TEST_CHAT_ID = '973949451';
@@ -256,3 +261,142 @@ test('handleTelegramUpdate enforces strict chat_id allowlist and edits messages 
   assert.equal(calls[2].body.message_id, 10);
   assert.match(String(calls[2].body.text), /Ringkasan PnL/);
 });
+
+test('Telegram eval view, pause/resume controls, daily digest, and watchdog alerts work safely', async () => {
+  const nowMs = Date.parse('2026-12-25T01:05:00.000Z'); // 08:05 WIB
+  const snap = makeSnapshot(nowMs);
+
+  // Eval view & control action parsing
+  assert.equal(resolveCommandView('/eval'), 'eval');
+  assert.equal(resolveCallbackView('eval'), 'eval');
+  assert.equal(resolveControlAction('command', '/pause'), 'pause');
+  assert.equal(resolveControlAction('command', '/resume@MemeCoinMHIbot'), 'resume');
+  assert.equal(resolveControlAction('callback', 'toggle_pause'), 'toggle_pause');
+  assert.equal(resolveControlAction('callback', 'other'), null);
+
+  const evalView = renderDashboardView('eval', snap, nowMs);
+  assert.match(evalView.html, /Evaluasi vs Backtest OOS/);
+  assert.match(evalView.html, /COLLECTING/);
+  assert.match(evalView.html, /0\.25%/); // avg entry impact (20+30)/2 bps
+
+  // Daily digest schedule (08:00 WIB)
+  const first = shouldSendDailyDigest(null, nowMs, 8);
+  assert.equal(first.send, true);
+  assert.equal(first.wibDay, '2026-12-25');
+  assert.equal(shouldSendDailyDigest(first.wibDay, nowMs, 8).send, false);
+  assert.equal(shouldSendDailyDigest(null, Date.parse('2026-12-25T02:00:00.000Z'), 8).send, false);
+  assert.match(renderDailyDigest(snap, nowMs).html, /Daily Digest/);
+
+  // Watchdog alerts: stale checkpoint + low SOL + cooldown + recovery
+  const emptyState = { staleAlertActive: false, lowSolAlertActive: false, lowSolLastSentAtMs: 0 };
+  const badSnap: DashboardSnapshot = {
+    ...snap,
+    discovery: { committedSlot: 1, updatedAt: new Date(nowMs - 400_000).toISOString() },
+    walletSolBalance: 0.02
+  };
+  const r1 = evaluateWatchdogAlerts(badSnap, emptyState, DEFAULT_WATCHDOG_CONFIG, nowMs);
+  assert.equal(r1.alerts.length, 2);
+  assert.match(r1.alerts[0], /Discovery Stale/);
+  assert.match(r1.alerts[1], /Saldo Burner Rendah/);
+
+  // Within cooldown -> no duplicate alerts
+  const r2 = evaluateWatchdogAlerts(badSnap, r1.next, DEFAULT_WATCHDOG_CONFIG, nowMs + 60_000);
+  assert.equal(r2.alerts.length, 0);
+
+  // Recovered -> sends recovery alerts
+  const goodSnap: DashboardSnapshot = {
+    ...snap,
+    discovery: { committedSlot: 2, updatedAt: new Date(nowMs + 100_000).toISOString() },
+    walletSolBalance: 0.25
+  };
+  const r3 = evaluateWatchdogAlerts(goodSnap, r2.next, DEFAULT_WATCHDOG_CONFIG, nowMs + 120_000);
+  assert.equal(r3.alerts.length, 2);
+  assert.match(r3.alerts[0], /Discovery Pulih/);
+  assert.match(r3.alerts[1], /Saldo Burner Cukup/);
+
+  // Authorized /pause and toggle_pause callback update pause state safely
+  let paused = false;
+  const calls: Array<{ method: string; body: Record<string, unknown> }> = [];
+  const tg = new TelegramNotifier({
+    botToken: TEST_TOKEN,
+    chatId: TEST_CHAT_ID,
+    fetcher: async (input, init) => {
+      const method = String(input).split('/').pop() ?? '';
+      calls.push({ method, body: JSON.parse(String(init?.body ?? '{}')) });
+      return new Response(JSON.stringify({ ok: true, result: true }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' }
+      });
+    }
+  });
+  const deps = {
+    tg,
+    now: () => nowMs,
+    loadSnapshot: async () => ({ ...snap, paused }),
+    setPaused: async (next: boolean) => { paused = next; }
+  };
+  // Stranger cannot pause
+  assert.equal(await handleTelegramUpdate({
+    update_id: 9,
+    message: { message_id: 1, chat: { id: 999999 }, text: '/pause' }
+  }, deps), false);
+  assert.equal(paused, false);
+
+  assert.equal(await handleTelegramUpdate({
+    update_id: 10,
+    message: { message_id: 2, chat: { id: Number(TEST_CHAT_ID) }, text: '/pause' }
+  }, deps), true);
+  assert.equal(paused, true);
+  assert.match(String(calls[0].body.text), /PAUSED/);
+
+  assert.equal(await handleTelegramUpdate({
+    update_id: 11,
+    callback_query: {
+      id: 'cb-resume',
+      data: 'toggle_pause',
+      from: { id: Number(TEST_CHAT_ID) },
+      message: { message_id: 2, chat: { id: Number(TEST_CHAT_ID) } }
+    }
+  }, deps), true);
+  assert.equal(paused, false);
+
+  // ShadowTraderEngine skips BUY when paused without touching open positions
+  let clockMs = Date.parse('2026-12-24T18:00:00.000Z');
+  const engine = new ShadowTraderEngine({
+    config: DEFAULT_SHADOW_CONFIG,
+    now: () => clockMs,
+    isEntryPaused: () => true,
+    authorities: { async fetchMintAuthorities() { throw new Error('should not query'); } },
+    liquidity: { async fetchPoolLiquidityUsd() { throw new Error('should not query'); } },
+    jupiter: {
+      async solPriceUsd() { return 61; },
+      async quoteOrder() {
+        return {
+          status: 'ok',
+          quote: {
+            inputMint: SAMPLE_MINT, outputMint: WSOL_MINT, inAmountRaw: '1', outAmountRaw: '1',
+            inUsdValue: 3, outUsdValue: 3, priceImpactBps: 10, feeBps: 50, router: 'metis'
+          }
+        };
+      }
+    },
+    notifier: { enabled: false, async sendHtml() {} },
+    persistence: { async saveState() {}, async appendTrade() {} }
+  }, initialShadowState(clockMs));
+
+  await engine.ingestJournalChunk([JSON.stringify({
+    v: 1,
+    kind: 'PUMPSWAP_MIGRATED',
+    sourceId: 'pumpfun',
+    mint: SAMPLE_MINT,
+    pool: SAMPLE_POOL,
+    slot: 1,
+    occurredAt: new Date(clockMs).toISOString(),
+    evidenceId: `solana:${'5'.repeat(88)}:outer-1`,
+    loggedAt: new Date(clockMs).toISOString()
+  })], 100);
+  clockMs += 60_000;
+  assert.equal(await engine.processPendingEntries(), 0);
+  assert.equal(engine.snapshot().stats.skipReasons.PAUSED_BY_OPERATOR, 1);
+});
+

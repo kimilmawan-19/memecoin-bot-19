@@ -1,3 +1,4 @@
+import { existsSync } from 'node:fs';
 import { open, readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { validSolanaAddress } from './core/address.ts';
@@ -17,6 +18,7 @@ import {
 const defaultJournalPath = fileURLToPath(new URL('../data/discovered-events.jsonl', import.meta.url));
 const defaultStatePath = fileURLToPath(new URL('../data/shadow-state.json', import.meta.url));
 const defaultTradesPath = fileURLToPath(new URL('../data/shadow-trades.jsonl', import.meta.url));
+const defaultPauseFlagPath = fileURLToPath(new URL('../data/pause-entries.flag', import.meta.url));
 const DEFAULT_PUBLIC_RPC = 'https://api.mainnet-beta.solana.com';
 
 type CliArgs = Readonly<{
@@ -227,6 +229,7 @@ async function main(): Promise<void> {
     liquidity: makeGeckoLiquiditySource(gecko),
     jupiter,
     notifier,
+    isEntryPaused: () => existsSync(defaultPauseFlagPath),
     persistence: {
       saveState: (next) => writeShadowState(args.statePath, next),
       appendTrade: (trade) => appendShadowTrade(args.tradesPath, trade),
@@ -261,7 +264,9 @@ async function main(): Promise<void> {
       `Size: <b>$${config.positionUsd.toFixed(2)}</b> | Max slots: <b>${config.maxConcurrent}</b> | Poll: <b>${args.pollSeconds}s</b>`,
       `Open: <b>${snap.openPositions.length}</b> | Cum PnL: <b>$${snap.stats.cumulativePnlUsd.toFixed(2)}</b>` +
         (config.walletPublicKey ? `\nWallet: <code>${escapeHtml(config.walletPublicKey)}</code>` : '')
-    ].join('\n'), { replyMarkup: buildMenuKeyboard('menu') }).catch(() => {});
+    ].join('\n'), {
+      replyMarkup: buildMenuKeyboard('menu', { paused: existsSync(defaultPauseFlagPath) })
+    }).catch(() => {});
   }
 
   let stopping = false;

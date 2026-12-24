@@ -5,7 +5,9 @@ import {
 import type { ClosedShadowTrade, ShadowStateDocument } from '../shadow/engine.ts';
 import type { ClosedLiveTrade, LiveStateDocument } from '../live/engine.ts';
 
-export type DashboardView = 'menu' | 'status' | 'pos' | 'pnl' | 'trades' | 'wallet';
+export type DashboardView = 'menu' | 'status' | 'pos' | 'pnl' | 'trades' | 'eval' | 'wallet';
+
+export type ControlAction = 'pause' | 'resume' | 'toggle_pause';
 
 export type DiscoveryCheckpointSnapshot = Readonly<{
   committedSlot?: number;
@@ -21,23 +23,50 @@ export type DashboardSnapshot = Readonly<{
   walletPublicKey: string | null;
   walletSolBalance: number | null;
   solPriceUsd: number | null;
+  paused?: boolean;
 }>;
+
+export const OOS_BASELINE = Object.freeze({
+  trades: 73,
+  winPct: 42.5,
+  profitFactor: 1.78,
+  minGoLivePf: 1.2
+});
 
 export const DASHBOARD_COMMANDS: readonly TelegramBotCommand[] = Object.freeze([
   { command: 'menu', description: 'Panel kontrol interaktif' },
   { command: 'status', description: 'Status discovery, shadow & live' },
   { command: 'pos', description: 'Daftar posisi aktif & progress TP/SL' },
   { command: 'pnl', description: 'Statistik PnL, winrate & PF' },
+  { command: 'eval', description: 'Bandingkan Shadow vs Backtest OOS' },
   { command: 'trades', description: '5 trade tertutup terakhir' },
-  { command: 'wallet', description: 'Saldo SOL burner (read-only)' }
+  { command: 'wallet', description: 'Saldo SOL burner (read-only)' },
+  { command: 'pause', description: 'Jeda entry baru (exit tetap aktif)' },
+  { command: 'resume', description: 'Lanjutkan entry baru' }
 ]);
 
-const VALID_VIEWS = new Set<DashboardView>(['menu', 'status', 'pos', 'pnl', 'trades', 'wallet']);
+const VALID_VIEWS = new Set<DashboardView>(['menu', 'status', 'pos', 'pnl', 'trades', 'eval', 'wallet']);
 
 export function resolveCallbackView(data: string | undefined): DashboardView | null {
   if (!data) return null;
   const trimmed = data.trim().toLowerCase();
   if (VALID_VIEWS.has(trimmed as DashboardView)) return trimmed as DashboardView;
+  return null;
+}
+
+export function resolveControlAction(
+  kind: 'command' | 'callback',
+  raw: string | undefined
+): ControlAction | null {
+  if (!raw) return null;
+  if (kind === 'callback') {
+    return raw.trim().toLowerCase() === 'toggle_pause' ? 'toggle_pause' : null;
+  }
+  const firstToken = raw.trim().split(/\s+/)[0] ?? '';
+  if (!firstToken.startsWith('/')) return null;
+  const cmd = firstToken.slice(1).split('@')[0]?.toLowerCase() ?? '';
+  if (cmd === 'pause') return 'pause';
+  if (cmd === 'resume' || cmd === 'unpause') return 'resume';
   return null;
 }
 
@@ -51,6 +80,7 @@ export function resolveCommandView(text: string | undefined): DashboardView | nu
   if (cmd === 'status' || cmd === 'stat') return 'status';
   if (cmd === 'pos' || cmd === 'positions' || cmd === 'open') return 'pos';
   if (cmd === 'pnl' || cmd === 'stats' || cmd === 'summary') return 'pnl';
+  if (cmd === 'eval' || cmd === 'oos' || cmd === 'compare') return 'eval';
   if (cmd === 'trades' || cmd === 'history') return 'trades';
   if (cmd === 'wallet' || cmd === 'bal' || cmd === 'balance') return 'wallet';
   return null;
@@ -147,6 +177,9 @@ export function renderDashboardView(
   nowMs: number
 ): Readonly<{ html: string; replyMarkup: TelegramInlineKeyboardMarkup }> {
   const stamp = `<i>Update ${escapeHtml(formatWibClock(nowMs))}</i>`;
+  const paused = snapshot.paused === true;
+  const kb = (active: DashboardView): TelegramInlineKeyboardMarkup =>
+    buildMenuKeyboard(active, { paused });
 
   if (view === 'menu') {
     const sh = snapshot.shadowState;
@@ -159,20 +192,22 @@ export function renderDashboardView(
       ? `👛 Burner: <b>${snapshot.walletSolBalance.toFixed(4)} SOL</b>` +
         (snapshot.solPriceUsd !== null ? ` (~$${(snapshot.walletSolBalance * snapshot.solPriceUsd).toFixed(2)})` : '')
       : '👛 Burner: <i>n/a</i>';
-    const html = [
+    const lines = [
       '🤖 <b>Memecoin Bot — Control Panel</b>',
+      ...(paused ? ['⏸ <b>ENTRY PAUSED</b> (posisi terbuka tetap dijaga)'] : []),
       `🧪 Shadow: <b>${shOpen} open</b> | ${sh?.stats.tradesTotal ?? 0} trades | <b>${signedUsd(sh?.stats.cumulativePnlUsd ?? 0)}</b>`,
       `🟢 Live: <b>${escapeHtml(lvText)}</b>`,
       walletLine,
       '',
       'Pilih menu di bawah untuk update langsung:',
       stamp
-    ].join('\n');
-    return { html, replyMarkup: buildMenuKeyboard('menu') };
+    ];
+    return { html: lines.join('\n'), replyMarkup: kb('menu') };
   }
 
   if (view === 'status') {
     const lines: string[] = ['📊 <b>Status Bot</b>'];
+    lines.push(`🚦 <b>Entry:</b> ${paused ? '<code>PAUSED</code> (exit tetap aktif)' : '<code>ACTIVE</code>'}`);
     const cp = snapshot.discovery;
     if (cp && typeof cp.committedSlot === 'number') {
       const ageSec = typeof cp.updatedAt === 'string'
@@ -210,7 +245,7 @@ export function renderDashboardView(
     }
 
     lines.push('', stamp);
-    return { html: lines.join('\n'), replyMarkup: buildMenuKeyboard('status') };
+    return { html: lines.join('\n'), replyMarkup: kb('status') };
   }
 
   if (view === 'pos') {
@@ -251,7 +286,7 @@ export function renderDashboardView(
     }
 
     lines.push('', stamp);
-    return { html: lines.join('\n'), replyMarkup: buildMenuKeyboard('pos') };
+    return { html: lines.join('\n'), replyMarkup: kb('pos') };
   }
 
   if (view === 'pnl') {
@@ -297,7 +332,47 @@ export function renderDashboardView(
       '',
       stamp
     ];
-    return { html: lines.join('\n'), replyMarkup: buildMenuKeyboard('pnl') };
+    return { html: lines.join('\n'), replyMarkup: kb('pnl') };
+  }
+
+  if (view === 'eval') {
+    const shStats = computeTradeStats(snapshot.shadowTrades);
+    const avgImpact = (trades: readonly (ClosedShadowTrade | ClosedLiveTrade)[], field: 'entryImpactBps' | 'exitImpactBps'): string => {
+      const vals = trades.map((t) => t[field]).filter((v): v is number => typeof v === 'number' && Number.isFinite(v));
+      if (vals.length === 0) return 'n/a';
+      const avg = vals.reduce((a, b) => a + b, 0) / vals.length;
+      return `${(avg / 100).toFixed(2)}%`;
+    };
+    const pfNumeric = shStats.profitFactorLabel === '∞'
+      ? Number.POSITIVE_INFINITY
+      : Number(shStats.profitFactorLabel);
+    const verdict = shStats.count < 10
+      ? `⏳ <b>COLLECTING</b> (${shStats.count}/10 trade min untuk cek awal)`
+      : pfNumeric >= OOS_BASELINE.profitFactor
+        ? '🟢 <b>OUTPERFORMING</b> (PF &gt;= OOS 1.78)'
+        : pfNumeric >= OOS_BASELINE.minGoLivePf
+          ? '🟡 <b>ON_TRACK</b> (PF &gt;= ambang 1.20)'
+          : '🔴 <b>BELOW_OOS</b> (PF &lt; 1.20 — tahan scale-up)';
+
+    const lvStats = computeTradeStats(snapshot.liveTrades);
+    const lines = [
+      '🧪 <b>Evaluasi vs Backtest OOS</b>',
+      `Patokan OOS: n=${OOS_BASELINE.trades} | Win <b>${OOS_BASELINE.winPct}%</b> | PF <b>${OOS_BASELINE.profitFactor}</b>`,
+      '',
+      `<b>Shadow Saat Ini</b>`,
+      `• Trades: <b>${shStats.count}</b> | Win: <b>${shStats.winPct.toFixed(1)}%</b> | PF: <b>${shStats.profitFactorLabel}</b>`,
+      `• Avg Impact: in <code>${avgImpact(snapshot.shadowTrades, 'entryImpactBps')}</code> / out <code>${avgImpact(snapshot.shadowTrades, 'exitImpactBps')}</code>`,
+      `• Verdict: ${verdict}`
+    ];
+    if (lvStats.count > 0) {
+      lines.push(
+        '',
+        '<b>Live Micro-Pilot</b>',
+        `• Trades: <b>${lvStats.count}</b> | Win: <b>${lvStats.winPct.toFixed(1)}%</b> | PF: <b>${lvStats.profitFactorLabel}</b> | PnL <b>${escapeHtml(signedUsd(lvStats.pnlUsd))}</b>`
+      );
+    }
+    lines.push('', stamp);
+    return { html: lines.join('\n'), replyMarkup: kb('eval') };
   }
 
   if (view === 'trades') {
@@ -325,7 +400,7 @@ export function renderDashboardView(
       }
     }
     lines.push('', stamp);
-    return { html: lines.join('\n'), replyMarkup: buildMenuKeyboard('trades') };
+    return { html: lines.join('\n'), replyMarkup: kb('trades') };
   }
 
   // wallet view
@@ -350,11 +425,119 @@ export function renderDashboardView(
     lines.push('<i>BURNER_PUBLIC_KEY belum dikonfigurasi.</i>');
   }
   lines.push('', stamp);
-  const base = buildMenuKeyboard('wallet');
+  const base = kb('wallet');
   return {
     html: lines.join('\n'),
     replyMarkup: {
       inline_keyboard: extraRow.length > 0 ? [extraRow, ...base.inline_keyboard] : base.inline_keyboard
     }
+  };
+}
+
+export function renderDailyDigest(
+  snapshot: DashboardSnapshot,
+  nowMs: number
+): Readonly<{ html: string; replyMarkup: TelegramInlineKeyboardMarkup }> {
+  const shStats = computeTradeStats(snapshot.shadowTrades);
+  const lvStats = computeTradeStats(snapshot.liveTrades);
+  const wibDay = new Date(nowMs + 7 * 3_600_000).toISOString().slice(0, 10);
+  const lines = [
+    `☀️ <b>Daily Digest — ${escapeHtml(wibDay)} (08:00 WIB)</b>`,
+    snapshot.paused ? '🚦 Entry: <code>PAUSED</code>' : '🚦 Entry: <code>ACTIVE</code>',
+    `🧪 Shadow: <b>${snapshot.shadowState?.openPositions.length ?? 0} open</b> | ${shStats.count} trades | Win <b>${shStats.winPct.toFixed(1)}%</b> | PF <b>${shStats.profitFactorLabel}</b> | Total <b>${escapeHtml(signedUsd(snapshot.shadowState?.stats.cumulativePnlUsd ?? 0))}</b>`,
+    snapshot.liveState
+      ? `🟢 Live: <b>${snapshot.liveState.openPositions.length} open</b> | ${lvStats.count} trades | Win <b>${lvStats.winPct.toFixed(1)}%</b> | Total <b>${escapeHtml(signedUsd(snapshot.liveState.stats.cumulativePnlUsd))}</b>`
+      : '🟢 Live: <i>standby</i>',
+    snapshot.walletSolBalance !== null
+      ? `👛 Burner: <b>${snapshot.walletSolBalance.toFixed(4)} SOL</b>` +
+        (snapshot.solPriceUsd !== null ? ` (~$${(snapshot.walletSolBalance * snapshot.solPriceUsd).toFixed(2)})` : '')
+      : '👛 Burner: <i>n/a</i>'
+  ];
+  return {
+    html: lines.join('\n'),
+    replyMarkup: buildMenuKeyboard('menu', { paused: snapshot.paused === true })
+  };
+}
+
+export function shouldSendDailyDigest(
+  lastSentWibDay: string | null,
+  nowMs: number,
+  targetHourWib = 8
+): Readonly<{ send: boolean; wibDay: string }> {
+  const wibDate = new Date(nowMs + 7 * 3_600_000);
+  const wibDay = wibDate.toISOString().slice(0, 10);
+  const wibHour = wibDate.getUTCHours();
+  const send = wibHour === targetHourWib && lastSentWibDay !== wibDay;
+  return { send, wibDay };
+}
+
+export type WatchdogState = Readonly<{
+  staleAlertActive: boolean;
+  lowSolAlertActive: boolean;
+  lowSolLastSentAtMs: number;
+}>;
+
+export type WatchdogConfig = Readonly<{
+  staleCheckpointSec: number;
+  lowSolThreshold: number;
+  lowSolCooldownMs: number;
+}>;
+
+export const DEFAULT_WATCHDOG_CONFIG: WatchdogConfig = Object.freeze({
+  staleCheckpointSec: 300,
+  lowSolThreshold: 0.04,
+  lowSolCooldownMs: 6 * 3_600_000
+});
+
+export function evaluateWatchdogAlerts(
+  snapshot: DashboardSnapshot,
+  prev: WatchdogState,
+  config: WatchdogConfig,
+  nowMs: number
+): Readonly<{ alerts: readonly string[]; next: WatchdogState }> {
+  const alerts: string[] = [];
+  let staleAlertActive = prev.staleAlertActive;
+  let lowSolAlertActive = prev.lowSolAlertActive;
+  let lowSolLastSentAtMs = prev.lowSolLastSentAtMs;
+
+  const updatedAt = snapshot.discovery?.updatedAt;
+  if (typeof updatedAt === 'string') {
+    const parsedMs = Date.parse(updatedAt);
+    if (Number.isFinite(parsedMs)) {
+      const ageSec = Math.max(0, Math.round((nowMs - parsedMs) / 1_000));
+      if (ageSec > config.staleCheckpointSec && !staleAlertActive) {
+        staleAlertActive = true;
+        alerts.push(
+          `⚠️ <b>[WATCHDOG] Discovery Stale</b>\nCheckpoint tidak update selama <b>${escapeHtml(formatDuration(ageSec * 1_000))}</b> (batas ${Math.round(config.staleCheckpointSec / 60)}m). Cek <code>memecoin-bot.service</code>.`
+        );
+      } else if (ageSec <= config.staleCheckpointSec && staleAlertActive) {
+        staleAlertActive = false;
+        alerts.push(
+          `✅ <b>[WATCHDOG] Discovery Pulih</b>\nCheckpoint kembali aktif (${ageSec}s lalu).`
+        );
+      }
+    }
+  }
+
+  if (snapshot.walletSolBalance !== null) {
+    if (snapshot.walletSolBalance < config.lowSolThreshold) {
+      if (!lowSolAlertActive || nowMs - lowSolLastSentAtMs >= config.lowSolCooldownMs) {
+        lowSolAlertActive = true;
+        lowSolLastSentAtMs = nowMs;
+        alerts.push(
+          `⚠️ <b>[WATCHDOG] Saldo Burner Rendah</b>\nSaldo saat ini <b>${snapshot.walletSolBalance.toFixed(4)} SOL</b> (&lt; ${config.lowSolThreshold.toFixed(2)} SOL). Top-up bila ingin entry baru tetap berjalan.`
+        );
+      }
+    } else if (lowSolAlertActive) {
+      lowSolAlertActive = false;
+      alerts.push(
+        `✅ <b>[WATCHDOG] Saldo Burner Cukup</b>\nSaldo kembali ke <b>${snapshot.walletSolBalance.toFixed(4)} SOL</b>.`
+      );
+    }
+  }
+
+  return {
+    alerts,
+    next: { staleAlertActive, lowSolAlertActive, lowSolLastSentAtMs }
   };
 }

@@ -159,6 +159,7 @@ export type ShadowEngineDeps = Readonly<{
   jupiter: JupiterQuotePort;
   notifier: NotificationPort;
   persistence: ShadowPersistence;
+  isEntryPaused?: () => boolean;
   now?: () => number;
 }>;
 
@@ -419,6 +420,10 @@ export class ShadowTraderEngine {
       this.rollUtcDay(currentMs);
       if (this.killSwitch.active) {
         this.recordSkip(`KILL_SWITCH_${this.killSwitch.reason ?? 'ACTIVE'}`);
+        continue;
+      }
+      if (this.deps.isEntryPaused?.() === true) {
+        this.recordSkip('PAUSED_BY_OPERATOR');
         continue;
       }
       if (this.openPositions.length >= this.deps.config.maxConcurrent) {
