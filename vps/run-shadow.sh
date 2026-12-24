@@ -24,7 +24,8 @@ fi
 
 cd "$REPO"
 mkdir -p data
-exec "$NODE" src/shadow-trader.ts \
+exec "$NODE" --dns-result-order=ipv4first --no-network-family-autoselection \
+  src/shadow-trader.ts \
   --position-usd "${SHADOW_POSITION_USD:-3}" \
   --min-liquidity-usd "${SHADOW_MIN_LIQUIDITY_USD:-20000}" \
   --max-concurrent "${SHADOW_MAX_CONCURRENT:-3}" \
