@@ -579,3 +579,53 @@ test('stream session stops when consecutive discards suggest parser drift', asyn
   assert.match(errors[0].message, /discard limit reached/);
   await session.stop();
 });
+
+test('stream session skips program catalog when explicitly requested and preserves checkpoint schemas', async () => {
+  const client = new FakeClient();
+  let describeCalls = 0;
+  client.describeProgram = async () => {
+    describeCalls++;
+    throw new Error('Parsed Streams connection failed');
+  };
+  const checkpoints: DiscoveryCheckpointV3[] = [];
+  const batches: DiscoveryBatch[] = [];
+  const errors: Error[] = [];
+  const prior = checkpoint(item.slot - 1, 'd'.repeat(64));
+  const session = new DiscoveryStreamSession(client, {
+    checkpoint: prior,
+    verify: async (signature) => signature === item.signature
+      ? rawTransaction(item.slot + 1, fixtureInstructions()) : null,
+    finalizedSlot: async () => item.slot,
+    reconcile: async () => ({ events: [], pages: 0, transactionsRead: 0, estimatedCredits: 0 }),
+    writeCheckpoint: async (next) => { checkpoints.push(next); },
+    onBatch: (batch) => { batches.push(batch); },
+    onError: (error) => { errors.push(error); },
+    now: () => new Date('2026-10-19T00:00:00.000Z'),
+    sleep: async () => {},
+    skipProgramCatalog: true,
+    scope: 'graduated',
+    autoReconnect: false
+  });
+
+  await session.start();
+  assert.equal(describeCalls, 0);
+  assert.equal(client.connectCalls, 1);
+  assert.equal(client.subscriptions.length, 2);
+  assert.deepEqual(checkpoints.at(-1)?.programs, prior.programs);
+
+  client.emit({
+    subscription: 1,
+    contextSlot: item.slot + 2,
+    signature: item.signature,
+    slot: item.slot + 1,
+    instructions: [{ programId: PUMP_PROGRAM, instructionName: 'create_v2' }]
+  });
+  await new Promise((resolve) => setImmediate(resolve));
+  await new Promise((resolve) => setImmediate(resolve));
+
+  assert.equal(batches.length, 1);
+  assert.equal(batches[0].events[0].mint, item.expected.mint);
+  assert.deepEqual(checkpoints.at(-1)?.programs, prior.programs);
+  assert.deepEqual(errors, []);
+  await session.stop();
+});

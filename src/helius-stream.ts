@@ -43,6 +43,7 @@ type Arguments = Readonly<{
   factsMaxAgeHours: number;
   minLiquidityUsd: number;
   auditStatePath: string | null;
+  skipProgramCatalog: boolean;
 }>;
 
 let failureStage = 'starting';
@@ -149,6 +150,7 @@ async function main(): Promise<void> {
       budget,
       maxConsecutiveDiscards: args.maxConsecutiveDiscards,
       maxReconnectAttempts: args.maxReconnectAttempts,
+      ...(args.skipProgramCatalog ? { skipProgramCatalog: true } : {}),
       ...(backupStreams ? { backupClient: backupStreams } : {}),
       auditSlots: args.auditSlots,
       auditLagSlots: args.auditLagSlots,
@@ -343,6 +345,7 @@ function parseArguments(argv: readonly string[]): Arguments {
   let factsMaxAgeHours = 48;
   let minLiquidityUsd = 1_000;
   let auditStatePath: string | null = null;
+  let skipProgramCatalog = false;
   for (let index = 0; index < argv.length; index++) {
     const argument = argv[index];
     if (argument === '--max-gap-slots') {
@@ -389,6 +392,8 @@ function parseArguments(argv: readonly string[]): Arguments {
       factsMaxAgeHours = parseInteger(argv[++index], '--facts-max-age-hours');
     } else if (argument === '--min-liquidity-usd') {
       minLiquidityUsd = parseInteger(argv[++index], '--min-liquidity-usd');
+    } else if (argument === '--skip-program-catalog') {
+      skipProgramCatalog = true;
     } else {
       throw new Error('Invalid stream command arguments');
     }
@@ -416,7 +421,8 @@ function parseArguments(argv: readonly string[]): Arguments {
     auditIntervalMinutes, auditSlots, auditLagSlots, auditMaxCredits,
     statePath, scope, dailyCreditCap, maxRuntimeMinutes, maxConsecutiveDiscards,
     statusIntervalSeconds, journalPath, keepaliveSeconds, maxReconnectAttempts,
-    backupConnections, factsPath, factsMaxAgeHours, minLiquidityUsd, auditStatePath
+    backupConnections, factsPath, factsMaxAgeHours, minLiquidityUsd, auditStatePath,
+    skipProgramCatalog
   };
 }
 

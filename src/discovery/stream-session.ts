@@ -56,6 +56,7 @@ export interface StreamSessionOptions {
   scope?: 'all' | 'graduated';
   budget?: CreditBudget;
   maxConsecutiveDiscards?: number;
+  skipProgramCatalog?: boolean;
 }
 
 type Hint = Readonly<{
@@ -147,10 +148,12 @@ export class DiscoveryStreamSession {
 
   async start(): Promise<void> {
     if (this.stopped) throw new Error('Discovery stream already stopped');
-    await this.loadProgramDescriptions();
     const checkpoint = this.options.checkpoint;
-    if (checkpoint) {
-      this.assertSchemaCompatibility(checkpoint);
+    if (!this.options.skipProgramCatalog) {
+      await this.loadProgramDescriptions();
+      if (checkpoint) {
+        this.assertSchemaCompatibility(checkpoint);
+      }
     }
 
     this.client.onNotification((notification) => this.onNotification(notification));
@@ -342,6 +345,9 @@ export class DiscoveryStreamSession {
   }
 
   private programSchemas(): Record<string, DiscoveryProgramSchema> {
+    if (this.options.skipProgramCatalog) {
+      return this.options.checkpoint ? { ...this.options.checkpoint.programs } : {};
+    }
     const result: Record<string, DiscoveryProgramSchema> = {};
     for (const [program, description] of this.descriptions) {
       result[program] = {
@@ -402,10 +408,15 @@ export class DiscoveryStreamSession {
   }
 
   private async subscribeWith(client: StreamClientPort): Promise<void> {
-    const pump = this.descriptions.get(PUMP_PROGRAM);
-    const raydium = this.descriptions.get(RAYDIUM_CPMM_PROGRAM);
-    if (!pump || !raydium) throw new Error('Program description missing');
-    const migrations = PUMP_OPTIONAL_MIGRATIONS.filter((name) => pump.instructions.includes(name));
+    let migrations: readonly string[];
+    if (this.options.skipProgramCatalog) {
+      migrations = PUMP_OPTIONAL_MIGRATIONS;
+    } else {
+      const pump = this.descriptions.get(PUMP_PROGRAM);
+      const raydium = this.descriptions.get(RAYDIUM_CPMM_PROGRAM);
+      if (!pump || !raydium) throw new Error('Program description missing');
+      migrations = PUMP_OPTIONAL_MIGRATIONS.filter((name) => pump.instructions.includes(name));
+    }
     if (this.options.scope !== 'graduated') {
       await client.subscribe({
         programs: [PUMP_PROGRAM],

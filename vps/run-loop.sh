@@ -26,7 +26,7 @@ STREAM_ARGS=(src/helius-stream.ts
   --audit-max-credits 5000 --scope graduated --daily-credit-cap 45000
   --max-consecutive-discards 25 --keepalive-seconds 240
   --max-reconnect-attempts 10 --backup-connections 0
-  --status-interval-seconds 900 --state-path "$STATE_PATH")
+  --status-interval-seconds 900 --skip-program-catalog --state-path "$STATE_PATH")
 RECONCILE_ARGS=(src/helius-reconcile.ts --max-slots 10000 --max-credits 100000
   --page-limit 500 --accept-gap --state-path "$STATE_PATH")
 
