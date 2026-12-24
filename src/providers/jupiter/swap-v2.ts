@@ -2,7 +2,7 @@ import { validSolanaAddress } from '../../core/address.ts';
 
 export const JUPITER_SWAP_V2_ORDER_URL = 'https://api.jup.ag/swap/v2/order';
 export const WSOL_MINT = 'So11111111111111111111111111111111111111112';
-export const USDC_MINT = 'EPjFWdd5AufqSSqeM2q1NzybapC8G4wEGGkZwyTDt1v';
+export const USDC_MINT = 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v';
 
 const MAX_RESPONSE_BYTES = 512 * 1024;
 const REQUEST_TIMEOUT_MS = 10_000;

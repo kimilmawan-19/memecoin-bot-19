@@ -370,7 +370,7 @@ test('LiveTraderEngine runs BUY -> 4s quote STOP exit with real fill accounting,
   solBalance = 200_000_000n;
   failNextExecute = true;
   for (const mint of [
-    'EPjFWdd5AufqSSqeM2q1NzybapC8G4wEGGkZwyTDt1v',
+    'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v',
     'Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB'
   ]) {
     await engine.ingestJournalChunk([JSON.stringify({
