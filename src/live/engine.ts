@@ -7,7 +7,8 @@ import { WSOL_MINT, type JupiterQuotePort } from '../providers/jupiter/swap-v2.t
 import type { WalletTxRpcPort } from '../providers/solana/tx-rpc.ts';
 import type { BurnerSigner } from '../wallet/burner.ts';
 import {
-  validateAndSignSwapOrder, type JupiterExecutionPort, type SwapGuardLimits
+  deriveRetryExclusion, isRetryableProgramFailure, validateAndSignSwapOrder,
+  type JupiterExecutionPort, type SwapGuardLimits
 } from '../execution/jupiter/swap-v2-exec.ts';
 import {
   formatAlertMessage, formatEntryMessage, formatExitMessage, type NotificationPort
@@ -803,79 +804,115 @@ export class LiveTraderEngine {
         // fallback to tracked entryTokensRaw
       }
 
-      let sellOrder;
-      try {
-        sellOrder = await this.deps.executor.requestOrder({
-          inputMint: pos.mint,
-          outputMint: WSOL_MINT,
-          amountRaw: sellTokensRaw,
-          taker: this.deps.signer.publicKey,
-          slippageBps: sellSlippage
-        });
-      } catch {
-        await this.recordExecutionFailure('SELL', pos.mint, 'order_transport_error');
-        remaining.push({ ...pos, peakReturnPct, troughReturnPct, lastReturnPct: returnPct, lastCheckedAtMs: checkMs });
-        continue;
-      }
-      if (sellOrder.status !== 'ok') {
-        await this.recordExecutionFailure('SELL', pos.mint, sellOrder.status);
-        remaining.push({ ...pos, peakReturnPct, troughReturnPct, lastReturnPct: returnPct, lastCheckedAtMs: checkMs });
-        continue;
-      }
-
       const sellLimits: SwapGuardLimits = {
         maxPriceImpactBps: this.deps.config.maxExitImpactBps,
         maxSlippageBps: sellSlippage,
         maxFeeLamports: this.deps.config.maxFeeLamports,
         allowGasless: this.deps.config.allowGasless
       };
-      let signedSell;
-      try {
-        signedSell = validateAndSignSwapOrder(sellOrder.order, this.deps.signer, sellLimits);
-      } catch (error) {
-        const msg = error instanceof Error ? error.message : 'sell_guard_rejected';
-        await this.recordExecutionFailure('SELL', pos.mint, msg);
+
+      let excludeDexes: readonly string[] = [];
+      let excludeRouters: readonly string[] = [];
+      let confirmedSellOrder: { priceImpactBps: number | null; outAmountRaw: string } | null = null;
+      let confirmedExecSell: { signature: string; totalOutputAmountRaw: string } | null = null;
+      let sellFailureReason: string | null = null;
+      let sellUnknown = false;
+
+      for (let attempt = 1; attempt <= 2; attempt++) {
+        let sellOrder;
+        try {
+          sellOrder = await this.deps.executor.requestOrder({
+            inputMint: pos.mint,
+            outputMint: WSOL_MINT,
+            amountRaw: sellTokensRaw,
+            taker: this.deps.signer.publicKey,
+            slippageBps: sellSlippage,
+            ...(excludeDexes.length > 0 ? { excludeDexes } : {}),
+            ...(excludeRouters.length > 0 ? { excludeRouters } : {})
+          });
+        } catch {
+          if (attempt === 1) sellFailureReason = 'order_transport_error';
+          break;
+        }
+        if (sellOrder.status !== 'ok') {
+          if (attempt === 1) sellFailureReason = sellOrder.status;
+          break;
+        }
+
+        let signedSell;
+        try {
+          signedSell = validateAndSignSwapOrder(sellOrder.order, this.deps.signer, sellLimits);
+        } catch (error) {
+          sellFailureReason = error instanceof Error ? error.message : 'sell_guard_rejected';
+          break;
+        }
+
+        const execSell = await this.deps.executor.executeOrder({
+          signedTransactionBase64: signedSell.signedTransactionBase64,
+          requestId: sellOrder.order.requestId,
+          lastValidBlockHeight: sellOrder.order.lastValidBlockHeight
+        });
+
+        if (execSell.status === 'UNKNOWN') {
+          this.unresolvedOrder = {
+            side: 'SELL',
+            mint: pos.mint,
+            at: new Date(this.now()).toISOString(),
+            reason: execSell.reason
+          };
+          await this.recordExecutionFailure('SELL', pos.mint, execSell.reason);
+          await this.tripKillSwitch('UNRESOLVED_ORDER', [
+            `SELL ${pos.mint} status UNKNOWN (${execSell.reason})`,
+            'Periksa Solscan & saldo burner sebelum restart.'
+          ]);
+          sellUnknown = true;
+          break;
+        }
+        if (execSell.status === 'CONFIRMED') {
+          confirmedSellOrder = sellOrder.order;
+          confirmedExecSell = execSell;
+          break;
+        }
+
+        sellFailureReason = execSell.reason;
+        if (attempt === 1 && isRetryableProgramFailure(execSell)) {
+          const nextExclusions = deriveRetryExclusion(sellOrder.order, excludeDexes, excludeRouters);
+          if (nextExclusions) {
+            excludeDexes = nextExclusions.excludeDexes;
+            excludeRouters = nextExclusions.excludeRouters;
+            await this.deps.persistence.onEvent?.({
+              mode: 'live-sell-retry',
+              mint: pos.mint,
+              code: execSell.code,
+              excludeDexes,
+              excludeRouters
+            });
+            continue;
+          }
+        }
+        break;
+      }
+
+      if (sellUnknown) {
+        remaining.push({ ...pos, peakReturnPct, troughReturnPct, lastReturnPct: returnPct, lastCheckedAtMs: checkMs });
+        continue;
+      }
+      if (!confirmedSellOrder || !confirmedExecSell) {
+        await this.recordExecutionFailure('SELL', pos.mint, sellFailureReason ?? 'sell_failed');
         remaining.push({ ...pos, peakReturnPct, troughReturnPct, lastReturnPct: returnPct, lastCheckedAtMs: checkMs });
         continue;
       }
 
-      const execSell = await this.deps.executor.executeOrder({
-        signedTransactionBase64: signedSell.signedTransactionBase64,
-        requestId: sellOrder.order.requestId,
-        lastValidBlockHeight: sellOrder.order.lastValidBlockHeight
-      });
-
-      if (execSell.status === 'UNKNOWN') {
-        this.unresolvedOrder = {
-          side: 'SELL',
-          mint: pos.mint,
-          at: new Date(this.now()).toISOString(),
-          reason: execSell.reason
-        };
-        await this.recordExecutionFailure('SELL', pos.mint, execSell.reason);
-        await this.tripKillSwitch('UNRESOLVED_ORDER', [
-          `SELL ${pos.mint} status UNKNOWN (${execSell.reason})`,
-          'Periksa Solscan & saldo burner sebelum restart.'
-        ]);
-        remaining.push({ ...pos, peakReturnPct, troughReturnPct, lastReturnPct: returnPct, lastCheckedAtMs: checkMs });
-        continue;
-      }
-      if (execSell.status === 'FAILED') {
-        await this.recordExecutionFailure('SELL', pos.mint, execSell.reason);
-        remaining.push({ ...pos, peakReturnPct, troughReturnPct, lastReturnPct: returnPct, lastCheckedAtMs: checkMs });
-        continue;
-      }
-
-      const exitLamports = execSell.totalOutputAmountRaw !== '0'
-        ? execSell.totalOutputAmountRaw
-        : sellOrder.order.outAmountRaw;
+      const exitLamports = confirmedExecSell.totalOutputAmountRaw !== '0'
+        ? confirmedExecSell.totalOutputAmountRaw
+        : confirmedSellOrder.outAmountRaw;
       closedCount++;
       await this.recordClosedTrade(
         { ...pos, peakReturnPct, troughReturnPct, lastReturnPct: returnPct, lastCheckedAtMs: checkMs },
         exitReason,
         exitLamports,
-        sellOrder.order.priceImpactBps,
-        execSell.signature,
+        confirmedSellOrder.priceImpactBps,
+        confirmedExecSell.signature,
         false,
         this.now(),
         remaining.length

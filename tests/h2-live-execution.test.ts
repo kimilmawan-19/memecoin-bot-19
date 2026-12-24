@@ -10,7 +10,8 @@ import {
   SolanaTxRpcClient, SPL_TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID
 } from '../src/providers/solana/tx-rpc.ts';
 import {
-  JupiterSwapV2Executor, validateAndSignSwapOrder
+  deriveRetryExclusion, isRetryableProgramFailure, JupiterSwapV2Executor,
+  validateAndSignSwapOrder
 } from '../src/execution/jupiter/swap-v2-exec.ts';
 import { WSOL_MINT } from '../src/providers/jupiter/swap-v2.ts';
 import {
@@ -391,3 +392,211 @@ test('LiveTraderEngine runs BUY -> 4s quote STOP exit with real fill accounting,
   assert.equal(engine.snapshot().killSwitch.reason, 'EXECUTION_FAILURES');
   assert.equal(alerts.some((a) => a.includes('KILL-SWITCH LIVE')), true);
 });
+
+test('JupiterSwapV2Executor serializes excludeDexes/excludeRouters and parses routePlan labels', async () => {
+  const burner = generateBurnerKeypair();
+  const unsignedTx = makeUnsignedV0Tx([burner.signer.publicKeyBytes]);
+  let capturedUrl: URL | null = null;
+  const executor = new JupiterSwapV2Executor({
+    requestsPerMinute: 600,
+    sleep: async () => {},
+    fetcher: async (input) => {
+      capturedUrl = new URL(String(input));
+      return new Response(JSON.stringify({
+        requestId: 'req-filter-1',
+        inputMint: SAMPLE_MINT,
+        outputMint: WSOL_MINT,
+        inAmount: '1499648',
+        outAmount: '24409514',
+        priceImpact: 0,
+        feeBps: 2,
+        router: 'metis',
+        routePlan: [
+          { swapInfo: { label: 'Meteora DLMM Pro' } },
+          { swapInfo: { label: 'Meteora DLMM Pro' } },
+          { swapInfo: { label: 'Raydium CLMM' } }
+        ],
+        transaction: unsignedTx,
+        lastValidBlockHeight: '123456',
+        gasless: false,
+        signatureFeeLamports: 5000,
+        prioritizationFeeLamports: 0,
+        rentFeeLamports: 0,
+        taker: burner.signer.publicKey
+      }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+  });
+
+  const res = await executor.requestOrder({
+    inputMint: SAMPLE_MINT,
+    outputMint: WSOL_MINT,
+    amountRaw: '1499648',
+    taker: burner.signer.publicKey,
+    slippageBps: 250,
+    excludeDexes: ['Meteora DLMM', 'Meteora DLMM'],
+    excludeRouters: ['jupiterz']
+  });
+  assert.equal(res.status, 'ok');
+  assert.equal(capturedUrl?.searchParams.get('excludeDexes'), 'Meteora DLMM');
+  assert.equal(capturedUrl?.searchParams.get('excludeRouters'), 'jupiterz');
+  if (res.status === 'ok') {
+    assert.deepEqual(res.order.routeLabels, ['Meteora DLMM Pro', 'Raydium CLMM']);
+  }
+
+  await assert.rejects(() => executor.requestOrder({
+    inputMint: SAMPLE_MINT,
+    outputMint: WSOL_MINT,
+    amountRaw: '1499648',
+    taker: burner.signer.publicKey,
+    slippageBps: 250,
+    excludeDexes: ['bad,label']
+  }), /Invalid excludeDexes/);
+
+  assert.equal(isRetryableProgramFailure({ status: 'FAILED', signature: SAMPLE_SIG, code: 4615026, reason: 'execute_code_4615026' }), true);
+  assert.equal(isRetryableProgramFailure({ status: 'FAILED', signature: null, code: -1005, reason: 'execute_code_-1005' }), false);
+  assert.equal(isRetryableProgramFailure({ status: 'UNKNOWN', signature: null, code: 4615026, reason: 'x' }), false);
+
+  assert.deepEqual(
+    deriveRetryExclusion({ router: 'metis', routeLabels: ['Meteora DLMM Pro'] }),
+    { excludeDexes: ['Meteora DLMM Pro'], excludeRouters: [] }
+  );
+  assert.deepEqual(
+    deriveRetryExclusion({ router: 'metis', routeLabels: [] }),
+    { excludeDexes: [], excludeRouters: ['metis'] }
+  );
+});
+
+test('LiveTraderEngine retries SELL once excluding failing route on positive program error code', async () => {
+  const burner = generateBurnerKeypair();
+  const unsignedTx = makeUnsignedV0Tx([burner.signer.publicKeyBytes]);
+  const clockMs = Date.parse('2026-12-24T16:00:00.000Z');
+  const orderCalls: Array<{ excludeDexes?: readonly string[]; excludeRouters?: readonly string[] }> = [];
+  const events: Array<Record<string, unknown>> = [];
+  const trades: ClosedLiveTrade[] = [];
+
+  const initial: LiveStateDocument = {
+    ...initialLiveState(clockMs),
+    openPositions: [{
+      id: `live:${SAMPLE_MINT}:1`,
+      mint: SAMPLE_MINT,
+      pool: SAMPLE_POOL,
+      router: 'metis',
+      openedAtMs: clockMs - 60_000,
+      deadlineMs: clockMs + 3_600_000,
+      entryLiquidityUsd: 40_000,
+      entrySolLamports: '20000000',
+      entrySol: 0.02,
+      entryUsd: 3,
+      entrySolPriceUsd: 150,
+      entryTokensRaw: '1499648',
+      entryImpactBps: 10,
+      entryTxSignature: SAMPLE_SIG,
+      peakReturnPct: 0,
+      troughReturnPct: 0,
+      lastReturnPct: 0,
+      lastCheckedAtMs: clockMs - 4_000,
+      consecutiveNoRoute: 0
+    }]
+  };
+
+  let sellExecAttempt = 0;
+  const engine = new LiveTraderEngine({
+    config: { ...DEFAULT_LIVE_CONFIG, maxExecutionFailures: 1 },
+    signer: burner.signer,
+    now: () => clockMs,
+    sleep: async () => {},
+    authorities: { async fetchMintAuthorities() { return new Map(); } },
+    liquidity: { async fetchPoolLiquidityUsd() { return 40_000; } },
+    quoteClient: {
+      async solPriceUsd() { return 150; },
+      async quoteOrder(params) {
+        return {
+          status: 'ok',
+          quote: {
+            inputMint: params.inputMint,
+            outputMint: WSOL_MINT,
+            inAmountRaw: params.amountRaw,
+            outAmountRaw: '32000000', // +60% -> TARGET
+            inUsdValue: 4.8,
+            outUsdValue: 4.8,
+            priceImpactBps: 10,
+            feeBps: 50,
+            router: 'metis'
+          }
+        };
+      }
+    },
+    executor: {
+      async requestOrder(params) {
+        orderCalls.push({ excludeDexes: params.excludeDexes, excludeRouters: params.excludeRouters });
+        return {
+          status: 'ok',
+          order: {
+            requestId: `sell-req-${orderCalls.length}`,
+            inputMint: params.inputMint,
+            outputMint: params.outputMint,
+            inAmountRaw: params.amountRaw,
+            outAmountRaw: '32000000',
+            otherAmountThresholdRaw: null,
+            priceImpactBps: 10,
+            feeBps: 50,
+            feeMint: null,
+            router: orderCalls.length === 1 ? 'metis' : 'jupiterz',
+            routeLabels: orderCalls.length === 1 ? [] : [],
+            transactionBase64: unsignedTx,
+            lastValidBlockHeight: '100',
+            gasless: false,
+            signatureFeeLamports: 5000,
+            prioritizationFeeLamports: 0,
+            rentFeeLamports: 0,
+            signatureFeePayer: burner.signer.publicKey
+          }
+        };
+      },
+      async executeOrder() {
+        sellExecAttempt++;
+        if (sellExecAttempt === 1) {
+          return {
+            status: 'FAILED',
+            signature: SAMPLE_SIG,
+            code: 4615026,
+            reason: 'execute_code_4615026'
+          };
+        }
+        return {
+          status: 'CONFIRMED',
+          signature: '7'.repeat(88),
+          slot: '200',
+          totalInputAmountRaw: '1499648',
+          totalOutputAmountRaw: '32000000',
+          inputAmountResultRaw: '1499648',
+          outputAmountResultRaw: '32000000'
+        };
+      }
+    },
+    rpc: {
+      async getBalanceLamports() { return 200_000_000n; },
+      async getTokenBalanceRaw() { return 1_499_648n; },
+      async getLatestBlockhash() { return { blockhash: encodeBase58(new Uint8Array(32).fill(1)), lastValidBlockHeight: 100 }; },
+      async simulateTransaction() { return { ok: true, err: null, unitsConsumed: 5000 }; },
+      async sendTransaction() { return SAMPLE_SIG; },
+      async getSignatureStatus() { return { found: true, confirmationStatus: 'confirmed', err: null }; }
+    },
+    notifier: { enabled: false, async sendHtml() {} },
+    persistence: {
+      async saveState() {},
+      async appendTrade(trade) { trades.push(trade); },
+      onEvent(event) { events.push(event); }
+    }
+  }, initial);
+
+  assert.equal(await engine.pollOpenPositions(), 1);
+  assert.equal(orderCalls.length, 2);
+  assert.deepEqual(orderCalls[1].excludeRouters, ['metis']);
+  assert.equal(trades.length, 1);
+  assert.equal(trades[0].exitTxSignature, '7'.repeat(88));
+  assert.equal(engine.snapshot().stats.executionFailures, 0);
+  assert.equal(engine.snapshot().killSwitch.active, false);
+  assert.equal(events.some((e) => e.mode === 'live-sell-retry'), true);
+});
+

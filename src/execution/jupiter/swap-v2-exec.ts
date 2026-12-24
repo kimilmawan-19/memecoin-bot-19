@@ -13,6 +13,8 @@ const POSITIVE_INT = /^[1-9][0-9]{0,38}$/;
 const UINT_STRING = /^(?:0|[1-9][0-9]{0,38})$/;
 const API_KEY_PATTERN = /^[\x21-\x7e]{8,256}$/;
 const SIGNATURE_PATTERN = /^[1-9A-HJ-NP-Za-km-z]{64,96}$/;
+const DEX_LABEL_PATTERN = /^[A-Za-z0-9 _.-]{1,64}$/;
+const ROUTER_NAME_PATTERN = /^[A-Za-z0-9_-]{1,32}$/;
 
 export type LiveSwapOrder = Readonly<{
   requestId: string;
@@ -32,6 +34,7 @@ export type LiveSwapOrder = Readonly<{
   prioritizationFeeLamports: number;
   rentFeeLamports: number;
   signatureFeePayer: string | null;
+  routeLabels?: readonly string[];
 }>;
 
 export type SwapOrderOutcome =
@@ -62,6 +65,33 @@ export type SwapExecutionOutcome =
       reason: string;
     }>;
 
+// Positive /execute codes represent on-chain program reverts (Jupiter's own
+// transport/expiry/unknown codes are negative), so they are safe to re-quote.
+export function isRetryableProgramFailure(outcome: SwapExecutionOutcome): boolean {
+  return outcome.status === 'FAILED' && outcome.code !== null && outcome.code > 0;
+}
+
+export function deriveRetryExclusion(
+  order: Pick<LiveSwapOrder, 'router' | 'routeLabels'>,
+  prevExcludeDexes: readonly string[] = [],
+  prevExcludeRouters: readonly string[] = []
+): Readonly<{ excludeDexes: readonly string[]; excludeRouters: readonly string[] }> | null {
+  const newLabels = (order.routeLabels ?? []).filter((label) => !prevExcludeDexes.includes(label));
+  if (newLabels.length > 0) {
+    return {
+      excludeDexes: [...prevExcludeDexes, ...newLabels],
+      excludeRouters: [...prevExcludeRouters]
+    };
+  }
+  if (order.router && order.router !== 'unknown' && !prevExcludeRouters.includes(order.router)) {
+    return {
+      excludeDexes: [...prevExcludeDexes],
+      excludeRouters: [...prevExcludeRouters, order.router]
+    };
+  }
+  return null;
+}
+
 export type SwapGuardLimits = Readonly<{
   maxPriceImpactBps: number;
   maxSlippageBps: number;
@@ -76,6 +106,8 @@ export interface JupiterExecutionPort {
     amountRaw: string;
     taker: string;
     slippageBps: number;
+    excludeDexes?: readonly string[];
+    excludeRouters?: readonly string[];
   }>): Promise<SwapOrderOutcome>;
   executeOrder(params: Readonly<{
     signedTransactionBase64: string;
@@ -120,6 +152,39 @@ function parseImpactBps(record: Record<string, unknown>): number | null {
 
 function nonNegNum(value: unknown): number {
   return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : 0;
+}
+
+function sanitizeFilterList(
+  values: readonly string[] | undefined,
+  pattern: RegExp,
+  field: string
+): string[] {
+  if (!values || values.length === 0) return [];
+  const seen = new Set<string>();
+  for (const raw of values) {
+    const trimmed = raw.trim();
+    if (!pattern.test(trimmed)) {
+      throw new Error(`Invalid ${field} entry`);
+    }
+    seen.add(trimmed);
+  }
+  return [...seen];
+}
+
+function parseRouteLabels(routePlan: unknown): string[] {
+  if (!Array.isArray(routePlan)) return [];
+  const labels = new Set<string>();
+  for (const hop of routePlan) {
+    if (!hop || typeof hop !== 'object' || Array.isArray(hop)) continue;
+    const swapInfo = (hop as Record<string, unknown>).swapInfo;
+    if (!swapInfo || typeof swapInfo !== 'object' || Array.isArray(swapInfo)) continue;
+    const label = (swapInfo as Record<string, unknown>).label;
+    if (typeof label === 'string') {
+      const trimmed = label.trim();
+      if (DEX_LABEL_PATTERN.test(trimmed)) labels.add(trimmed);
+    }
+  }
+  return [...labels];
 }
 
 async function readBoundedJson(response: Response, label: string): Promise<Record<string, unknown>> {
@@ -212,6 +277,8 @@ export class JupiterSwapV2Executor implements JupiterExecutionPort {
     amountRaw: string;
     taker: string;
     slippageBps: number;
+    excludeDexes?: readonly string[];
+    excludeRouters?: readonly string[];
   }>): Promise<SwapOrderOutcome> {
     if (!validSolanaAddress(params.inputMint) || !validSolanaAddress(params.outputMint) ||
         params.inputMint === params.outputMint || !validSolanaAddress(params.taker) ||
@@ -219,6 +286,9 @@ export class JupiterSwapV2Executor implements JupiterExecutionPort {
         !Number.isInteger(params.slippageBps) || params.slippageBps < 0 || params.slippageBps > 5_000) {
       throw new Error('Invalid Jupiter order parameters');
     }
+
+    const excludeDexes = sanitizeFilterList(params.excludeDexes, DEX_LABEL_PATTERN, 'excludeDexes');
+    const excludeRouters = sanitizeFilterList(params.excludeRouters, ROUTER_NAME_PATTERN, 'excludeRouters');
 
     await this.pace();
     const url = new URL(this.orderEndpoint.toString());
@@ -228,6 +298,12 @@ export class JupiterSwapV2Executor implements JupiterExecutionPort {
     url.searchParams.set('taker', params.taker);
     url.searchParams.set('slippageBps', String(params.slippageBps));
     url.searchParams.set('maxSupportedTransactionVersion', '0');
+    if (excludeDexes.length > 0) {
+      url.searchParams.set('excludeDexes', excludeDexes.join(','));
+    }
+    if (excludeRouters.length > 0) {
+      url.searchParams.set('excludeRouters', excludeRouters.join(','));
+    }
 
     let response: Response;
     try {
@@ -284,6 +360,8 @@ export class JupiterSwapV2Executor implements JupiterExecutionPort {
     }
     if (record.outAmount === '0') return { status: 'no_route' };
 
+    const routeLabels = parseRouteLabels(record.routePlan);
+
     return {
       status: 'ok',
       order: {
@@ -305,7 +383,8 @@ export class JupiterSwapV2Executor implements JupiterExecutionPort {
         signatureFeeLamports: nonNegNum(record.signatureFeeLamports),
         prioritizationFeeLamports: nonNegNum(record.prioritizationFeeLamports),
         rentFeeLamports: nonNegNum(record.rentFeeLamports),
-        signatureFeePayer: typeof record.signatureFeePayer === 'string' ? record.signatureFeePayer : null
+        signatureFeePayer: typeof record.signatureFeePayer === 'string' ? record.signatureFeePayer : null,
+        routeLabels
       }
     };
   }

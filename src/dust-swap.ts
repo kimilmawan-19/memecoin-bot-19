@@ -5,7 +5,8 @@ import { loadBurnerSigner } from './wallet/burner.ts';
 import { JupiterSwapV2Client, USDC_MINT, WSOL_MINT } from './providers/jupiter/swap-v2.ts';
 import { SolanaTxRpcClient } from './providers/solana/tx-rpc.ts';
 import {
-  JupiterSwapV2Executor, validateAndSignSwapOrder, type SwapGuardLimits
+  deriveRetryExclusion, isRetryableProgramFailure, JupiterSwapV2Executor,
+  validateAndSignSwapOrder, type SwapGuardLimits
 } from './execution/jupiter/swap-v2-exec.ts';
 
 const DEFAULT_WALLET_PATH = join(homedir(), '.config', 'memecoin-bot', 'burner-wallet.json');
@@ -19,21 +20,31 @@ type CliArgs = Readonly<{
   mint: string;
   usd: number;
   slippageBps: number;
+  amountBps: number;
+  excludeDexes: readonly string[];
+  excludeRouters: readonly string[];
   confirm: boolean;
   walletPath: string;
   rpcUrl: string;
 }>;
 
+function parseCsvList(raw: string): string[] {
+  return raw.split(',').map((item) => item.trim()).filter((item) => item.length > 0);
+}
+
 function parseArgs(argv: readonly string[]): CliArgs {
   const modeRaw = argv[0] ?? 'roundtrip';
   if (modeRaw !== 'buy' && modeRaw !== 'sell' && modeRaw !== 'roundtrip') {
     throw new Error(
-      'Usage: node src/dust-swap.ts [buy|sell|roundtrip] [--mint MINT] [--usd 1.5] [--slippage-bps 250] [--dry-run | --confirm]'
+      'Usage: node src/dust-swap.ts [buy|sell|roundtrip] [--mint MINT] [--usd 1.5] [--slippage-bps 250] [--amount-bps 10000] [--exclude-dexes A,B] [--exclude-routers metis] [--dry-run | --confirm]'
     );
   }
   let mint = USDC_MINT;
   let usd = 1.5;
   let slippageBps = 250;
+  let amountBps = 10_000;
+  let excludeDexes: string[] = [];
+  let excludeRouters: string[] = [];
   let confirm = false;
   let walletPath = DEFAULT_WALLET_PATH;
   let rpcUrl = DEFAULT_RPC_URL;
@@ -47,6 +58,9 @@ function parseArgs(argv: readonly string[]): CliArgs {
     if (arg === '--mint') mint = next;
     else if (arg === '--usd') usd = Number(next);
     else if (arg === '--slippage-bps') slippageBps = Number(next);
+    else if (arg === '--amount-bps') amountBps = Number(next);
+    else if (arg === '--exclude-dexes') excludeDexes = parseCsvList(next);
+    else if (arg === '--exclude-routers') excludeRouters = parseCsvList(next);
     else if (arg === '--wallet-path') walletPath = next;
     else if (arg === '--rpc-url') rpcUrl = next;
     else throw new Error(`Unknown argument: ${arg}`);
@@ -60,7 +74,21 @@ function parseArgs(argv: readonly string[]): CliArgs {
   if (!Number.isInteger(slippageBps) || slippageBps < 10 || slippageBps > 1_000) {
     throw new Error('--slippage-bps must be an integer between 10 and 1000');
   }
-  return { mode: modeRaw, mint, usd, slippageBps, confirm, walletPath, rpcUrl };
+  if (!Number.isInteger(amountBps) || amountBps < 5_000 || amountBps > 10_000) {
+    throw new Error('--amount-bps must be an integer between 5000 and 10000');
+  }
+  return {
+    mode: modeRaw,
+    mint,
+    usd,
+    slippageBps,
+    amountBps,
+    excludeDexes,
+    excludeRouters,
+    confirm,
+    walletPath,
+    rpcUrl
+  };
 }
 
 function resolveRpcEndpoint(explicitUrl: string): { endpoint: string; apiKey?: string } {
@@ -126,7 +154,9 @@ async function main(): Promise<void> {
       outputMint: args.mint,
       amountRaw: lamportsIn.toString(),
       taker: signer.publicKey,
-      slippageBps: args.slippageBps
+      slippageBps: args.slippageBps,
+      excludeDexes: args.excludeDexes,
+      excludeRouters: args.excludeRouters
     });
     if (orderOutcome.status !== 'ok') {
       throw new Error(`BUY order unavailable: ${orderOutcome.status}`);
@@ -135,6 +165,7 @@ async function main(): Promise<void> {
     process.stdout.write(`${JSON.stringify({
       step: 'buy-order-inspected',
       router: orderOutcome.order.router,
+      routeLabels: orderOutcome.order.routeLabels ?? [],
       inLamports: orderOutcome.order.inAmountRaw,
       expectedOutRaw: orderOutcome.order.outAmountRaw,
       priceImpactBps: orderOutcome.order.priceImpactBps,
@@ -186,44 +217,91 @@ async function main(): Promise<void> {
       throw new Error('No token balance found on-chain to sell');
     }
 
-    const sellOrder = await executor.requestOrder({
-      inputMint: args.mint,
-      outputMint: WSOL_MINT,
-      amountRaw: tokenBalance.toString(),
-      taker: signer.publicKey,
-      slippageBps: args.slippageBps
-    });
-    if (sellOrder.status !== 'ok') {
-      throw new Error(`SELL order unavailable: ${sellOrder.status}`);
+    const sellAmountRaw = args.amountBps < 10_000
+      ? (tokenBalance * BigInt(args.amountBps)) / 10_000n
+      : tokenBalance;
+    if (sellAmountRaw <= 0n) {
+      throw new Error('Computed sell amount is zero');
     }
-    const signedSell = validateAndSignSwapOrder(sellOrder.order, signer, limits);
-    process.stdout.write(`${JSON.stringify({
-      step: 'sell-order-inspected',
-      router: sellOrder.order.router,
-      inTokensRaw: sellOrder.order.inAmountRaw,
-      expectedOutLamports: sellOrder.order.outAmountRaw,
-      priceImpactBps: sellOrder.order.priceImpactBps,
-      feeBps: sellOrder.order.feeBps,
-      gasless: sellOrder.order.gasless,
-      txVersion: signedSell.inspected.version
-    })}\n`);
 
-    if (!args.confirm) return;
+    let excludeDexes: readonly string[] = args.excludeDexes;
+    let excludeRouters: readonly string[] = args.excludeRouters;
+    let lastExecSell: Awaited<ReturnType<typeof executor.executeOrder>> | null = null;
 
-    const execSell = await executor.executeOrder({
-      signedTransactionBase64: signedSell.signedTransactionBase64,
-      requestId: sellOrder.order.requestId,
-      lastValidBlockHeight: sellOrder.order.lastValidBlockHeight
-    });
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      const sellOrder = await executor.requestOrder({
+        inputMint: args.mint,
+        outputMint: WSOL_MINT,
+        amountRaw: sellAmountRaw.toString(),
+        taker: signer.publicKey,
+        slippageBps: args.slippageBps,
+        excludeDexes,
+        excludeRouters
+      });
+      if (sellOrder.status !== 'ok') {
+        if (attempt === 1) throw new Error(`SELL order unavailable: ${sellOrder.status}`);
+        process.stdout.write(`${JSON.stringify({
+          step: 'sell-retry-unavailable',
+          attempt,
+          status: sellOrder.status,
+          excludeDexes,
+          excludeRouters
+        })}\n`);
+        break;
+      }
+      const signedSell = validateAndSignSwapOrder(sellOrder.order, signer, limits);
+      process.stdout.write(`${JSON.stringify({
+        step: attempt === 1 ? 'sell-order-inspected' : 'sell-retry-order-inspected',
+        attempt,
+        router: sellOrder.order.router,
+        routeLabels: sellOrder.order.routeLabels ?? [],
+        excludeDexes,
+        excludeRouters,
+        inTokensRaw: sellOrder.order.inAmountRaw,
+        expectedOutLamports: sellOrder.order.outAmountRaw,
+        priceImpactBps: sellOrder.order.priceImpactBps,
+        feeBps: sellOrder.order.feeBps,
+        gasless: sellOrder.order.gasless,
+        txVersion: signedSell.inspected.version
+      })}\n`);
+
+      if (!args.confirm) return;
+
+      const execSell = await executor.executeOrder({
+        signedTransactionBase64: signedSell.signedTransactionBase64,
+        requestId: sellOrder.order.requestId,
+        lastValidBlockHeight: sellOrder.order.lastValidBlockHeight
+      });
+      lastExecSell = execSell;
+      if (execSell.status === 'CONFIRMED') break;
+      if (attempt === 1 && isRetryableProgramFailure(execSell)) {
+        const nextExclusions = deriveRetryExclusion(sellOrder.order, excludeDexes, excludeRouters);
+        if (nextExclusions) {
+          process.stdout.write(`${JSON.stringify({
+            step: 'sell-attempt-failed-retrying',
+            attempt,
+            code: execSell.code,
+            signature: execSell.signature,
+            nextExcludeDexes: nextExclusions.excludeDexes,
+            nextExcludeRouters: nextExclusions.excludeRouters
+          })}\n`);
+          excludeDexes = nextExclusions.excludeDexes;
+          excludeRouters = nextExclusions.excludeRouters;
+          continue;
+        }
+      }
+      break;
+    }
+
     const solBalanceAfter = await rpc.getBalanceLamports(signer.publicKey);
     process.stdout.write(`${JSON.stringify({
       step: 'sell-executed',
-      ...execSell,
-      ...(execSell.signature ? { solscanTxUrl: `https://solscan.io/tx/${encodeURIComponent(execSell.signature)}` } : {}),
+      ...(lastExecSell ?? { status: 'FAILED', signature: null, code: null, reason: 'no_order' }),
+      ...(lastExecSell?.signature ? { solscanTxUrl: `https://solscan.io/tx/${encodeURIComponent(lastExecSell.signature)}` } : {}),
       solBalanceAfter: +(Number(solBalanceAfter) / 1_000_000_000).toFixed(6),
       solDeltaLamports: (solBalanceAfter - solBalanceBefore).toString()
     })}\n`);
-    if (execSell.status !== 'CONFIRMED') process.exitCode = 1;
+    if (!lastExecSell || lastExecSell.status !== 'CONFIRMED') process.exitCode = 1;
   }
 }
 
