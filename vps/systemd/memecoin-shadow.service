@@ -1,0 +1,14 @@
+[Unit]
+Description=Memecoin real-time shadow quote trader + Telegram notifier
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/ubuntu/memecoin-bot
+ExecStart=/usr/bin/bash /home/ubuntu/memecoin-bot/vps/run-shadow.sh
+Restart=always
+RestartSec=15
+MemoryMax=512M
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,314 @@
+import assert from 'node:assert/strict';
+import { chmod, mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import {
+  createTelegramNotifierFromEnv, escapeHtml, formatEntryMessage, formatExitMessage,
+  TelegramNotifier
+} from '../src/notifications/telegram.ts';
+import {
+  decodeBase58, encodeBase58, generateBurnerKeypair, initOrLoadBurnerWallet, loadBurnerSigner
+} from '../src/wallet/burner.ts';
+import { JupiterSwapV2Client, USDC_MINT, WSOL_MINT } from '../src/providers/jupiter/swap-v2.ts';
+import {
+  DEFAULT_SHADOW_CONFIG, initialShadowState, ShadowTraderEngine,
+  type ClosedShadowTrade, type ShadowStateDocument
+} from '../src/shadow/engine.ts';
+
+const SAMPLE_MINT = '7xKXtg2CW87d97TXJSDpbD5jBkheTqA83TZRuJosgAsU';
+const SAMPLE_MINT_2 = '9n4nbM75f5Ui33ZbPYXn59EwSgE8CGsHtAeTH5YFeJ9E';
+const SAMPLE_POOL = '58oQChx4yWmvKdwLLZzBi4ChoCc2fqCUWBkwMihLYQo2';
+
+test('TelegramNotifier sends escaped HTML, cancels error streams, and never leaks bot token', async () => {
+  const token = '123456789:ABCDEFGHIJKLMNOPQRSTUVWXYZ_12345678';
+  const chatId = '-100987654321';
+  let capturedUrl = '';
+  let capturedBody = '';
+  const okNotifier = new TelegramNotifier({
+    botToken: token,
+    chatId,
+    fetcher: async (input, init) => {
+      capturedUrl = String(input);
+      capturedBody = String(init?.body ?? '');
+      return new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' }
+      });
+    }
+  });
+
+  const entryHtml = formatEntryMessage({
+    mode: 'SHADOW',
+    mint: SAMPLE_MINT,
+    pool: SAMPLE_POOL,
+    liquidityUsd: 42_500,
+    solAmount: 0.02,
+    usdAmount: 3,
+    priceImpactBps: 45,
+    router: 'metis',
+    openCount: 1,
+    maxConcurrent: 3,
+    walletPublicKey: SAMPLE_MINT_2
+  });
+  await okNotifier.sendHtml(entryHtml);
+  assert.equal(capturedUrl.includes(token), true);
+  assert.match(capturedBody, /GMGN Chart/);
+  assert.match(capturedBody, /GMGN Wallet/);
+  assert.equal(escapeHtml('<script>"&'), '&lt;script&gt;&quot;&amp;');
+
+  let canceled = false;
+  const badStream = new ReadableStream<Uint8Array>({
+    start(controller) { controller.enqueue(new Uint8Array([1, 2, 3])); },
+    cancel() { canceled = true; }
+  });
+  const failingNotifier = new TelegramNotifier({
+    botToken: token,
+    chatId,
+    fetcher: async () => new Response(badStream, {
+      status: 401,
+      headers: { 'content-type': 'application/json' }
+    })
+  });
+
+  await assert.rejects(
+    () => failingNotifier.sendHtml('hello'),
+    (error: unknown) => {
+      assert.ok(error instanceof Error);
+      assert.equal(error.message.includes(token), false);
+      assert.equal(error.message, 'Telegram API request rejected');
+      return true;
+    }
+  );
+  assert.equal(canceled, true);
+  assert.equal(createTelegramNotifierFromEnv({}).enabled, false);
+});
+
+test('Burner wallet generates valid Ed25519 Solana keypair, preserves existing key, and enforces chmod 600', async () => {
+  const sample = new Uint8Array([0, 0, 1, 2, 3, 255]);
+  assert.deepEqual(decodeBase58(encodeBase58(sample)), sample);
+
+  const generated = generateBurnerKeypair(new Date('2026-12-24T00:00:00.000Z'));
+  const sig = generated.signer.signMessage(new Uint8Array([10, 20, 30]));
+  assert.equal(sig.byteLength, 64);
+
+  const dir = await mkdtemp(join(tmpdir(), 'burner-test-'));
+  try {
+    const walletPath = join(dir, 'burner-wallet.json');
+    const first = await initOrLoadBurnerWallet(walletPath, new Date('2026-12-24T00:00:00.000Z'));
+    assert.equal(first.status, 'created');
+    const second = await initOrLoadBurnerWallet(walletPath, new Date('2026-12-24T01:00:00.000Z'));
+    assert.equal(second.status, 'existing');
+    assert.equal(second.publicKey, first.publicKey);
+
+    if (process.platform !== 'win32') {
+      await chmod(walletPath, 0o644);
+      await assert.rejects(() => loadBurnerSigner(walletPath), /permissions are too open/);
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('JupiterSwapV2Client parses quotes, handles no_route, and caches SOL/USD price', async () => {
+  let calls = 0;
+  let seenApiKey: string | null = null;
+  const client = new JupiterSwapV2Client({
+    apiKey: 'jup_free_test_key_123456',
+    requestsPerMinute: 600,
+    sleep: async () => {},
+    fetcher: async (input, init) => {
+      calls++;
+      const headers = init?.headers as Record<string, string> | undefined;
+      seenApiKey = headers?.['x-api-key'] ?? null;
+      const url = new URL(String(input));
+      assert.equal(url.searchParams.has('api-key'), false);
+      if (url.searchParams.get('outputMint') === USDC_MINT) {
+        return new Response(JSON.stringify({
+          inAmount: '100000000',
+          outAmount: '15000000',
+          priceImpact: -0.01,
+          feeBps: 2,
+          router: 'metis'
+        }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      return new Response(JSON.stringify({
+        inAmount: '20000000',
+        outAmount: '500000000',
+        inUsdValue: 3,
+        outUsdValue: 2.98,
+        priceImpact: -0.42,
+        feeBps: 50,
+        router: 'metis'
+      }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+  });
+
+  const solPrice1 = await client.solPriceUsd();
+  const solPrice2 = await client.solPriceUsd();
+  assert.equal(solPrice1, 150);
+  assert.equal(solPrice2, 150);
+  assert.equal(calls, 1);
+  assert.equal(seenApiKey, 'jup_free_test_key_123456');
+
+  const buy = await client.quoteOrder({
+    inputMint: WSOL_MINT,
+    outputMint: SAMPLE_MINT,
+    amountRaw: '20000000',
+    slippageBps: 250
+  });
+  assert.equal(buy.status, 'ok');
+  if (buy.status === 'ok') {
+    assert.equal(buy.quote.outAmountRaw, '500000000');
+    assert.equal(buy.quote.priceImpactBps, 42);
+    assert.equal(buy.quote.router, 'metis');
+  }
+});
+
+test('ShadowTraderEngine enforces +60s gate, retries unindexed pool, exits at TARGET/STOP, and triggers kill-switch', async () => {
+  let clockMs = Date.parse('2026-12-24T12:00:00.000Z');
+  const notifications: string[] = [];
+  const closedTrades: ClosedShadowTrade[] = [];
+  let savedState: ShadowStateDocument = initialShadowState(clockMs);
+  let poolLiquidity: number | null = null;
+  let sellLamportsOut = '30000000'; // +50% on 20_000_000 lamports
+
+  const engine = new ShadowTraderEngine({
+    config: {
+      ...DEFAULT_SHADOW_CONFIG,
+      positionUsd: 3,
+      maxDailyLossUsd: 1,
+      maxCumulativeLossUsd: 5
+    },
+    now: () => clockMs,
+    authorities: {
+      async fetchMintAuthorities(mints) {
+        return new Map(mints.map((m) => [m, { mintAuthorityRevoked: true, freezeAuthorityRevoked: true }]));
+      }
+    },
+    liquidity: {
+      async fetchPoolLiquidityUsd() {
+        return poolLiquidity;
+      }
+    },
+    jupiter: {
+      async solPriceUsd() { return 150; },
+      async quoteOrder(params) {
+        if (params.inputMint === WSOL_MINT) {
+          return {
+            status: 'ok',
+            quote: {
+              inputMint: WSOL_MINT,
+              outputMint: params.outputMint,
+              inAmountRaw: '20000000',
+              outAmountRaw: '999000000',
+              inUsdValue: 3,
+              outUsdValue: 2.98,
+              priceImpactBps: 35,
+              feeBps: 50,
+              router: 'metis'
+            }
+          };
+        }
+        return {
+          status: 'ok',
+          quote: {
+            inputMint: params.inputMint,
+            outputMint: WSOL_MINT,
+            inAmountRaw: params.amountRaw,
+            outAmountRaw: sellLamportsOut,
+            inUsdValue: 4.5,
+            outUsdValue: 4.5,
+            priceImpactBps: 40,
+            feeBps: 50,
+            router: 'metis'
+          }
+        };
+      }
+    },
+    notifier: {
+      enabled: true,
+      async sendHtml(html) { notifications.push(html); }
+    },
+    persistence: {
+      async saveState(next) { savedState = next; },
+      async appendTrade(trade) { closedTrades.push(trade); }
+    }
+  }, savedState);
+
+  const line1 = JSON.stringify({
+    v: 1,
+    kind: 'PUMPSWAP_MIGRATED',
+    sourceId: 'pumpfun',
+    mint: SAMPLE_MINT,
+    pool: SAMPLE_POOL,
+    slot: 485400000,
+    occurredAt: new Date(clockMs).toISOString(),
+    evidenceId: `solana:${'5'.repeat(88)}:outer-1`,
+    loggedAt: new Date(clockMs).toISOString()
+  });
+
+  assert.equal(await engine.ingestJournalChunk([line1], 200), 1);
+  // Before +60s: nothing evaluated yet.
+  clockMs += 30_000;
+  assert.equal(await engine.processPendingEntries(), 0);
+
+  // At +60s: pool is still null (unindexed on GeckoTerminal) -> scheduled for +30s retry.
+  clockMs += 30_000;
+  assert.equal(await engine.processPendingEntries(), 0);
+  assert.equal(engine.snapshot().pending.length, 1);
+
+  // At +90s: pool indexed with $28,000 liquidity -> enters shadow position!
+  poolLiquidity = 28_000;
+  clockMs += 30_000;
+  assert.equal(await engine.processPendingEntries(), 1);
+  assert.equal(engine.snapshot().openPositions.length, 1);
+  assert.equal(notifications.length, 1);
+  assert.match(notifications[0], /\[SHADOW\] BUY/);
+
+  // 4 seconds later: quote returns 30_000_000 lamports (+50%) -> closes at TARGET!
+  clockMs += 4_000;
+  assert.equal(await engine.pollOpenPositions(), 1);
+  assert.equal(engine.snapshot().openPositions.length, 0);
+  assert.equal(closedTrades.length, 1);
+  assert.equal(closedTrades[0].exitReason, 'TARGET');
+  assert.equal(closedTrades[0].returnPct, 50);
+  assert.equal(closedTrades[0].pnlUsd, 1.5);
+
+  // Second trade hits STOP (-40% -> -$1.20), breaching maxDailyLossUsd=$1 -> activates kill-switch!
+  const line2 = JSON.stringify({
+    v: 1,
+    kind: 'RAYDIUM_POOL_CREATED',
+    sourceId: 'raydium-cpmm',
+    mint: SAMPLE_MINT_2,
+    pool: SAMPLE_POOL,
+    slot: 485400100,
+    occurredAt: new Date(clockMs).toISOString(),
+    evidenceId: `solana:${'6'.repeat(88)}:outer-1`,
+    loggedAt: new Date(clockMs).toISOString()
+  });
+  await engine.ingestJournalChunk([line2], 400);
+  clockMs += 60_000;
+  assert.equal(await engine.processPendingEntries(), 1);
+
+  sellLamportsOut = '5000000'; // -75% -> net -$2.25, daily PnL becomes +1.50 - 2.25 = -0.75... wait let's make it 0 -> -100% (-$3.00 -> daily = -$1.50 <= -$1.00)
+  sellLamportsOut = '1000000'; // -95% -> -$2.85, daily PnL = +1.50 - 2.85 = -$1.35 <= -$1.00!
+  clockMs += 4_000;
+  assert.equal(await engine.pollOpenPositions(), 1);
+  assert.equal(closedTrades.at(-1)?.exitReason, 'STOP');
+  assert.equal(engine.snapshot().killSwitch.active, true);
+  assert.equal(engine.snapshot().killSwitch.reason, 'DAILY_LOSS_CAP');
+  assert.equal(notifications.some((msg) => msg.includes('DAILY LOSS CAP AKTIF')), true);
+  assert.match(formatExitMessage({
+    mode: 'SHADOW',
+    reason: 'STOP',
+    mint: SAMPLE_MINT_2,
+    holdMs: 4_000,
+    returnPct: -95,
+    pnlUsd: -2.85,
+    dailyPnlUsd: -1.35,
+    cumulativePnlUsd: -1.35,
+    openCount: 0,
+    maxConcurrent: 3
+  }), /SELL \(STOP\)/);
+});

@@ -15,6 +15,9 @@
     "backtest:qa": "node src/qa-report.ts",
     "backtest:facts": "node src/refresh-facts.ts",
     "backtest:replay": "node src/paper-replay.ts",
+    "burner:wallet": "node src/burner-wallet.ts",
+    "telegram:test": "node src/telegram-test.ts",
+    "shadow:trader": "node src/shadow-trader.ts",
     "test": "node --test tests/*.test.ts",
     "typecheck": "tsc -p tsconfig.json"
   },

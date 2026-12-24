@@ -61,3 +61,33 @@ setelah tanggal freeze saja.
 Koleksi berjalan HANYA di VPS (keputusan user 3 Nov). Bila VPS mati > 2 jam dan
 belum pulih, koleksi berhenti — G1 mundur bersama; laptop TIDAK mengambil alih
 kecuali kamu menyatakan keputusan arsitektur baru secara eksplisit.
+
+## Addendum 24 Des 2026 — Verdict Out-of-Sample (73 trade) & Kalibrasi Shadow/Micro-Pilot
+
+Status: **APPROVED FOR REAL-TIME SHADOW -> BURNER MICRO-PILOT**.
+
+### 1. Bukti Out-of-Sample (`>= 4 Nov – 2 Des 2026`, `n = 73` trade murni di luar sampel freeze)
+Setelah harvesting tertarget atas pool `liq >= $20k` yang sebelumnya tertahan urutan `oldest-first`:
+- **Skenario realistis** (`250 bps` slippage + `2x25 bps` fee, size `$100`/posisi):
+  `n = 73`, `win = 42,5%`, `avgWin = +$38,92`, `avgLoss = -$16,11`, **`PF-winsor = 1,78`**,
+  `Net PnL = +$530,20`, `MaxDD = $109,76` (**`PnL/MaxDD = 4,83x`**), `maxConcurrent = 3`,
+  `maxLossStreak = 5`, `maxUnderwater = 5,3` hari.
+- **Skenario biaya berat** (`500 bps` slippage + `2x25 bps` fee = `5,5%` round-trip):
+  `win = 35,6%`, **`PF-winsor = 1,48`**, `Net PnL = +$369,93`, `MaxDD = $114,47` (**`PnL/MaxDD = 3,23x`**).
+- **Uji sensitivitas gap-stop**: menunda eksekusi stop-loss sampai penutupan bar 5m menggerus
+  76% PnL (`+$369,93 -> +$88,05`, `PF = 1,08`). Konsekuensi arsitektur: **pemantau exit wajib
+  memakai quote jual real-time tiap ~4 detik**, bukan menunggu candle 5 menit.
+
+### 2. Kalibrasi kriteria ke profil asimetris & batas Micro-Pilot
+Win rate `87,5%` saat freeze terbukti artefak sampel kecil Oktober; profil asli strategi adalah
+**asimetris (`Payoff ~2,4:1`, `win ~36-43%`, `PF ~1,5-1,8`)**. Aturan entry/exit tetap **BEKU**
+(`liq >= $20.000`, `mint+freeze revoked`, `+60s`, `stop -35% / target +50% / max-hold 3h`),
+dengan pagar operasional menuju live:
+1. **Burn-in Shadow Quote Real-Time (48 jam)**: `src/shadow-trader.ts` (Jupiter `/swap/v2/order`
+   beli di `+60s` dan quote jual tiap `4s` hanya saat posisi terbuka, `maxConcurrent = 3`) +
+   notifikasi Telegram.
+2. **Burner Micro-Pilot**: wallet burner terpisah di VPS (`chmod 600`, saldo maks `~$30`),
+   size `$2-$3` per posisi, `maxConcurrent = 3`, **auto-kill** pada rugi harian `-$10` atau
+   rugi kumulatif `-$15`, atau `>= 2` kegagalan eksekusi/rekonsiliasi.
+3. **Gate Scale-Up**: hanya naik size (`$3 -> $15 -> $50 -> $100`) setelah **`>= 25` live trade**
+   dengan **`PF-winsor live >= 1,20`**, `MaxDD <= 3,5R`, dan `0` anomali rekonsiliasi saldo.

@@ -1,0 +1,746 @@
+import { randomUUID } from 'node:crypto';
+import { appendFile, mkdir, open, readFile, rename, rm } from 'node:fs/promises';
+import { dirname } from 'node:path';
+import { validSolanaAddress } from '../core/address.ts';
+import type { MintAccountSource, PoolLiquiditySource } from '../enrichment/mint-facts.ts';
+import type { JupiterQuotePort } from '../providers/jupiter/swap-v2.ts';
+import { WSOL_MINT } from '../providers/jupiter/swap-v2.ts';
+import {
+  formatAlertMessage, formatEntryMessage, formatExitMessage, type NotificationPort
+} from '../notifications/telegram.ts';
+
+export type ShadowConfig = Readonly<{
+  minLiquidityUsd: number;
+  entryDelayMs: number;
+  maxEntryAgeMs: number;
+  liquidityRetryDelayMs: number;
+  maxLiquidityRetries: number;
+  positionUsd: number;
+  slippageBps: number;
+  maxEntryImpactBps: number;
+  stopLossFraction: number;
+  takeProfitFraction: number;
+  maxHoldMs: number;
+  maxConcurrent: number;
+  maxDailyLossUsd: number;
+  maxCumulativeLossUsd: number;
+  rugNoRouteConfirmPolls: number;
+  walletPublicKey: string | null;
+}>;
+
+export const DEFAULT_SHADOW_CONFIG: ShadowConfig = Object.freeze({
+  minLiquidityUsd: 20_000,
+  entryDelayMs: 60_000,
+  maxEntryAgeMs: 5 * 60_000,
+  liquidityRetryDelayMs: 30_000,
+  maxLiquidityRetries: 2,
+  positionUsd: 3,
+  slippageBps: 250,
+  maxEntryImpactBps: 500,
+  stopLossFraction: 0.35,
+  takeProfitFraction: 0.50,
+  maxHoldMs: 3 * 3_600_000,
+  maxConcurrent: 3,
+  maxDailyLossUsd: 10,
+  maxCumulativeLossUsd: 15,
+  rugNoRouteConfirmPolls: 3,
+  walletPublicKey: null
+});
+
+export type PendingCandidate = Readonly<{
+  mint: string;
+  pool: string;
+  sourceId: string;
+  kind: string;
+  occurredAtMs: number;
+  evaluateAtMs: number;
+  liquidityRetries: number;
+  mintAuthorityRevoked?: boolean;
+  freezeAuthorityRevoked?: boolean;
+}>;
+
+export type OpenShadowPosition = Readonly<{
+  id: string;
+  mint: string;
+  pool: string;
+  router: string;
+  openedAtMs: number;
+  deadlineMs: number;
+  entryLiquidityUsd: number;
+  entrySolLamports: string;
+  entrySol: number;
+  entryUsd: number;
+  entrySolPriceUsd: number;
+  entryTokensRaw: string;
+  entryImpactBps: number | null;
+  peakReturnPct: number;
+  troughReturnPct: number;
+  lastReturnPct: number;
+  lastCheckedAtMs: number;
+  consecutiveNoRoute: number;
+}>;
+
+export type ShadowExitReason = 'TARGET' | 'STOP' | 'MAX_HOLD' | 'RUG_NO_ROUTE';
+
+export type ClosedShadowTrade = Readonly<{
+  v: 1;
+  mode: 'SHADOW';
+  id: string;
+  mint: string;
+  pool: string;
+  router: string;
+  openedAt: string;
+  closedAt: string;
+  holdMs: number;
+  exitReason: ShadowExitReason;
+  entryLiquidityUsd: number;
+  entrySolLamports: string;
+  exitSolLamports: string;
+  entryUsd: number;
+  pnlUsd: number;
+  returnPct: number;
+  peakReturnPct: number;
+  troughReturnPct: number;
+  entryImpactBps: number | null;
+  exitImpactBps: number | null;
+}>;
+
+export type ShadowStats = Readonly<{
+  utcDay: string;
+  dailyPnlUsd: number;
+  cumulativePnlUsd: number;
+  tradesTotal: number;
+  winsTotal: number;
+  lossesTotal: number;
+  skippedTotal: number;
+  skipReasons: Readonly<Record<string, number>>;
+}>;
+
+export type KillSwitchState = Readonly<{
+  active: boolean;
+  reason: string | null;
+  triggeredAt: string | null;
+}>;
+
+export type ShadowStateDocument = Readonly<{
+  schemaVersion: 1;
+  updatedAt: string;
+  journalOffsetBytes: number;
+  seenMints: readonly string[];
+  pending: readonly PendingCandidate[];
+  openPositions: readonly OpenShadowPosition[];
+  stats: ShadowStats;
+  killSwitch: KillSwitchState;
+}>;
+
+export interface ShadowPersistence {
+  saveState(state: ShadowStateDocument): Promise<void>;
+  appendTrade(trade: ClosedShadowTrade): Promise<void>;
+  onEvent?(event: Record<string, unknown>): void | Promise<void>;
+}
+
+export type ShadowEngineDeps = Readonly<{
+  config: ShadowConfig;
+  authorities: MintAccountSource;
+  liquidity: PoolLiquiditySource;
+  jupiter: JupiterQuotePort;
+  notifier: NotificationPort;
+  persistence: ShadowPersistence;
+  now?: () => number;
+}>;
+
+const MAX_SEEN_MINTS = 5_000;
+
+function utcDayOf(ms: number): string {
+  return new Date(ms).toISOString().slice(0, 10);
+}
+
+export function initialShadowState(nowMs: number, journalOffsetBytes = 0, initialSeen: readonly string[] = []): ShadowStateDocument {
+  return {
+    schemaVersion: 1,
+    updatedAt: new Date(nowMs).toISOString(),
+    journalOffsetBytes,
+    seenMints: initialSeen.slice(-MAX_SEEN_MINTS),
+    pending: [],
+    openPositions: [],
+    stats: {
+      utcDay: utcDayOf(nowMs),
+      dailyPnlUsd: 0,
+      cumulativePnlUsd: 0,
+      tradesTotal: 0,
+      winsTotal: 0,
+      lossesTotal: 0,
+      skippedTotal: 0,
+      skipReasons: {}
+    },
+    killSwitch: {
+      active: false,
+      reason: null,
+      triggeredAt: null
+    }
+  };
+}
+
+export async function readShadowState(path: string): Promise<ShadowStateDocument | null> {
+  let raw: string;
+  try {
+    raw = await readFile(path, 'utf8');
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+    throw new Error('Unable to read shadow state file');
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new Error('Invalid shadow state JSON');
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('Invalid shadow state schema');
+  }
+  const doc = parsed as Record<string, unknown>;
+  if (doc.schemaVersion !== 1 ||
+      typeof doc.updatedAt !== 'string' ||
+      typeof doc.journalOffsetBytes !== 'number' || doc.journalOffsetBytes < 0 ||
+      !Array.isArray(doc.seenMints) ||
+      !Array.isArray(doc.pending) ||
+      !Array.isArray(doc.openPositions) ||
+      !doc.stats || typeof doc.stats !== 'object' ||
+      !doc.killSwitch || typeof doc.killSwitch !== 'object') {
+    throw new Error('Invalid shadow state schema');
+  }
+  return parsed as ShadowStateDocument;
+}
+
+export async function writeShadowState(path: string, state: ShadowStateDocument): Promise<void> {
+  const tempPath = `${path}.${process.pid}.${randomUUID()}.tmp`;
+  let handle: Awaited<ReturnType<typeof open>> | undefined;
+  try {
+    await mkdir(dirname(path), { recursive: true });
+    handle = await open(tempPath, 'wx', 0o600);
+    await handle.writeFile(`${JSON.stringify(state)}\n`, 'utf8');
+    await handle.sync();
+    await handle.close();
+    handle = undefined;
+    await rename(tempPath, path);
+  } finally {
+    await handle?.close().catch(() => {});
+    await rm(tempPath, { force: true }).catch(() => {});
+  }
+}
+
+export async function appendShadowTrade(path: string, trade: ClosedShadowTrade): Promise<void> {
+  await mkdir(dirname(path), { recursive: true });
+  await appendFile(path, `${JSON.stringify(trade)}\n`, { encoding: 'utf8', mode: 0o600 });
+}
+
+export class ShadowTraderEngine {
+  private readonly deps: ShadowEngineDeps;
+  private readonly now: () => number;
+  private seenSet: Set<string>;
+  private seenQueue: string[];
+  private pending: PendingCandidate[];
+  private openPositions: OpenShadowPosition[];
+  private journalOffsetBytes: number;
+  private stats: {
+    utcDay: string;
+    dailyPnlUsd: number;
+    cumulativePnlUsd: number;
+    tradesTotal: number;
+    winsTotal: number;
+    lossesTotal: number;
+    skippedTotal: number;
+    skipReasons: Record<string, number>;
+  };
+  private killSwitch: KillSwitchState;
+
+  constructor(deps: ShadowEngineDeps, restored: ShadowStateDocument) {
+    this.deps = deps;
+    this.now = deps.now ?? (() => Date.now());
+    this.journalOffsetBytes = restored.journalOffsetBytes;
+    this.seenQueue = [...restored.seenMints].slice(-MAX_SEEN_MINTS);
+    this.seenSet = new Set(this.seenQueue);
+    this.pending = [...restored.pending];
+    this.openPositions = [...restored.openPositions];
+    this.stats = {
+      utcDay: restored.stats.utcDay,
+      dailyPnlUsd: restored.stats.dailyPnlUsd,
+      cumulativePnlUsd: restored.stats.cumulativePnlUsd,
+      tradesTotal: restored.stats.tradesTotal,
+      winsTotal: restored.stats.winsTotal,
+      lossesTotal: restored.stats.lossesTotal,
+      skippedTotal: restored.stats.skippedTotal,
+      skipReasons: { ...restored.stats.skipReasons }
+    };
+    this.killSwitch = { ...restored.killSwitch };
+  }
+
+  snapshot(): ShadowStateDocument {
+    const currentMs = this.now();
+    this.rollUtcDay(currentMs);
+    return {
+      schemaVersion: 1,
+      updatedAt: new Date(currentMs).toISOString(),
+      journalOffsetBytes: this.journalOffsetBytes,
+      seenMints: [...this.seenQueue],
+      pending: [...this.pending],
+      openPositions: [...this.openPositions],
+      stats: {
+        ...this.stats,
+        skipReasons: { ...this.stats.skipReasons }
+      },
+      killSwitch: { ...this.killSwitch }
+    };
+  }
+
+  private rollUtcDay(nowMs: number): void {
+    const today = utcDayOf(nowMs);
+    if (this.stats.utcDay !== today) {
+      this.stats.utcDay = today;
+      this.stats.dailyPnlUsd = 0;
+      if (this.killSwitch.active && this.killSwitch.reason === 'DAILY_LOSS_CAP') {
+        this.killSwitch = { active: false, reason: null, triggeredAt: null };
+      }
+    }
+  }
+
+  private markSeen(mint: string): void {
+    if (this.seenSet.has(mint)) return;
+    this.seenSet.add(mint);
+    this.seenQueue.push(mint);
+    while (this.seenQueue.length > MAX_SEEN_MINTS) {
+      const evicted = this.seenQueue.shift();
+      if (evicted) this.seenSet.delete(evicted);
+    }
+  }
+
+  private recordSkip(reason: string): void {
+    this.stats.skippedTotal++;
+    this.stats.skipReasons[reason] = (this.stats.skipReasons[reason] ?? 0) + 1;
+  }
+
+  private async notifySafe(html: string): Promise<void> {
+    if (!this.deps.notifier.enabled) return;
+    try {
+      await this.deps.notifier.sendHtml(html);
+    } catch {
+      await this.deps.persistence.onEvent?.({
+        mode: 'shadow-warn',
+        reason: 'telegram_send_failed'
+      });
+    }
+  }
+
+  private async persist(): Promise<void> {
+    await this.deps.persistence.saveState(this.snapshot());
+  }
+
+  async ingestJournalChunk(lines: readonly string[], nextOffsetBytes: number): Promise<number> {
+    const nowMs = this.now();
+    this.rollUtcDay(nowMs);
+    let queued = 0;
+    for (const line of lines) {
+      if (line.trim().length === 0) continue;
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(line);
+      } catch {
+        continue;
+      }
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) continue;
+      const value = parsed as Record<string, unknown>;
+      if (value.v !== 1 || typeof value.mint !== 'string' || !validSolanaAddress(value.mint)) continue;
+      if (value.pool === null || value.pool === undefined ||
+          typeof value.pool !== 'string' || !validSolanaAddress(value.pool)) {
+        continue;
+      }
+      if (typeof value.occurredAt !== 'string') continue;
+      const occurredAtMs = Date.parse(value.occurredAt);
+      if (!Number.isSafeInteger(occurredAtMs)) continue;
+      if (this.seenSet.has(value.mint)) continue;
+      this.markSeen(value.mint);
+
+      if (nowMs - occurredAtMs > this.deps.config.maxEntryAgeMs) {
+        this.recordSkip('STALE_DISCOVERY_EVENT');
+        continue;
+      }
+      this.pending.push({
+        mint: value.mint,
+        pool: value.pool,
+        sourceId: typeof value.sourceId === 'string' ? value.sourceId : 'unknown',
+        kind: typeof value.kind === 'string' ? value.kind : 'unknown',
+        occurredAtMs,
+        evaluateAtMs: occurredAtMs + this.deps.config.entryDelayMs,
+        liquidityRetries: 0,
+        ...(typeof value.mintAuthorityRevoked === 'boolean'
+          ? { mintAuthorityRevoked: value.mintAuthorityRevoked } : {}),
+        ...(typeof value.freezeAuthorityRevoked === 'boolean'
+          ? { freezeAuthorityRevoked: value.freezeAuthorityRevoked } : {})
+      });
+      queued++;
+    }
+    if (nextOffsetBytes !== this.journalOffsetBytes || queued > 0) {
+      this.journalOffsetBytes = nextOffsetBytes;
+      await this.persist();
+    }
+    return queued;
+  }
+
+  async processPendingEntries(): Promise<number> {
+    const nowMs = this.now();
+    this.rollUtcDay(nowMs);
+    if (this.pending.length === 0) return 0;
+
+    const ready: PendingCandidate[] = [];
+    const waiting: PendingCandidate[] = [];
+    for (const item of this.pending) {
+      if (item.evaluateAtMs <= nowMs) ready.push(item);
+      else waiting.push(item);
+    }
+    if (ready.length === 0) return 0;
+    this.pending = waiting;
+
+    let opened = 0;
+    for (const candidate of ready) {
+      const currentMs = this.now();
+      this.rollUtcDay(currentMs);
+      if (this.killSwitch.active) {
+        this.recordSkip(`KILL_SWITCH_${this.killSwitch.reason ?? 'ACTIVE'}`);
+        continue;
+      }
+      if (this.openPositions.length >= this.deps.config.maxConcurrent) {
+        this.recordSkip('MAX_CONCURRENT_REACHED');
+        continue;
+      }
+      if (this.openPositions.some((pos) => pos.mint === candidate.mint)) {
+        this.recordSkip('ALREADY_OPEN');
+        continue;
+      }
+
+      // 1. Check Mint + Freeze authority revocation on-chain.
+      let mintRevoked = candidate.mintAuthorityRevoked ?? null;
+      let freezeRevoked = candidate.freezeAuthorityRevoked ?? null;
+      if (mintRevoked === null || freezeRevoked === null) {
+        try {
+          const map = await this.deps.authorities.fetchMintAuthorities([candidate.mint]);
+          const state = map.get(candidate.mint);
+          if (state) {
+            mintRevoked = mintRevoked ?? state.mintAuthorityRevoked;
+            freezeRevoked = freezeRevoked ?? state.freezeAuthorityRevoked;
+          }
+        } catch {
+          this.recordSkip('AUTHORITY_RPC_ERROR');
+          continue;
+        }
+      }
+      if (mintRevoked === false) {
+        this.recordSkip('MINT_AUTHORITY_ACTIVE');
+        continue;
+      }
+      if (freezeRevoked === false) {
+        this.recordSkip('FREEZE_AUTHORITY_ACTIVE');
+        continue;
+      }
+      if (mintRevoked !== true || freezeRevoked !== true) {
+        this.recordSkip('AUTHORITY_UNKNOWN');
+        continue;
+      }
+
+      // 2. Check pool liquidity >= $20,000 (retry briefly if freshly graduated pool is not indexed yet).
+      let liquidityUsd: number | null = null;
+      try {
+        liquidityUsd = await this.deps.liquidity.fetchPoolLiquidityUsd(candidate.pool);
+      } catch {
+        if (candidate.liquidityRetries < this.deps.config.maxLiquidityRetries) {
+          this.pending.push({
+            ...candidate,
+            liquidityRetries: candidate.liquidityRetries + 1,
+            evaluateAtMs: this.now() + this.deps.config.liquidityRetryDelayMs
+          });
+          continue;
+        }
+        this.recordSkip('LIQUIDITY_FETCH_ERROR');
+        continue;
+      }
+      if (liquidityUsd === null) {
+        if (candidate.liquidityRetries < this.deps.config.maxLiquidityRetries) {
+          this.pending.push({
+            ...candidate,
+            liquidityRetries: candidate.liquidityRetries + 1,
+            evaluateAtMs: this.now() + this.deps.config.liquidityRetryDelayMs
+          });
+          continue;
+        }
+        this.recordSkip('LIQUIDITY_UNINDEXED');
+        continue;
+      }
+      if (liquidityUsd < this.deps.config.minLiquidityUsd) {
+        this.recordSkip('LIQUIDITY_BELOW_MINIMUM');
+        continue;
+      }
+
+      // 3. Resolve live SOL/USD and obtain real-time Jupiter BUY quote.
+      let solPriceUsd: number;
+      try {
+        solPriceUsd = await this.deps.jupiter.solPriceUsd();
+      } catch {
+        this.recordSkip('SOL_PRICE_UNAVAILABLE');
+        continue;
+      }
+      const solAmount = this.deps.config.positionUsd / solPriceUsd;
+      const lamports = Math.max(10_000, Math.round(solAmount * 1_000_000_000));
+      const lamportsRaw = String(lamports);
+
+      let buyOutcome;
+      try {
+        buyOutcome = await this.deps.jupiter.quoteOrder({
+          inputMint: WSOL_MINT,
+          outputMint: candidate.mint,
+          amountRaw: lamportsRaw,
+          slippageBps: this.deps.config.slippageBps
+        });
+      } catch {
+        this.recordSkip('JUPITER_BUY_QUOTE_ERROR');
+        continue;
+      }
+      if (buyOutcome.status !== 'ok') {
+        this.recordSkip('JUPITER_NO_BUY_ROUTE');
+        continue;
+      }
+      const quote = buyOutcome.quote;
+      if (quote.priceImpactBps !== null && quote.priceImpactBps > this.deps.config.maxEntryImpactBps) {
+        this.recordSkip('ENTRY_IMPACT_TOO_HIGH');
+        continue;
+      }
+
+      const openedAtMs = this.now();
+      const entrySol = Number(quote.inAmountRaw) / 1_000_000_000;
+      const entryUsd = entrySol * solPriceUsd;
+      const position: OpenShadowPosition = {
+        id: `shadow:${candidate.mint}:${openedAtMs}`,
+        mint: candidate.mint,
+        pool: candidate.pool,
+        router: quote.router,
+        openedAtMs,
+        deadlineMs: openedAtMs + this.deps.config.maxHoldMs,
+        entryLiquidityUsd: liquidityUsd,
+        entrySolLamports: quote.inAmountRaw,
+        entrySol,
+        entryUsd,
+        entrySolPriceUsd: solPriceUsd,
+        entryTokensRaw: quote.outAmountRaw,
+        entryImpactBps: quote.priceImpactBps,
+        peakReturnPct: 0,
+        troughReturnPct: 0,
+        lastReturnPct: 0,
+        lastCheckedAtMs: openedAtMs,
+        consecutiveNoRoute: 0
+      };
+      this.openPositions.push(position);
+      opened++;
+      await this.persist();
+      await this.deps.persistence.onEvent?.({
+        mode: 'shadow-entry',
+        id: position.id,
+        mint: position.mint,
+        pool: position.pool,
+        router: position.router,
+        entryLiquidityUsd: Math.round(liquidityUsd),
+        entryUsd: +entryUsd.toFixed(2),
+        entrySol: +entrySol.toFixed(5),
+        entryTokensRaw: position.entryTokensRaw,
+        entryImpactBps: position.entryImpactBps,
+        openPositions: this.openPositions.length
+      });
+      await this.notifySafe(formatEntryMessage({
+        mode: 'SHADOW',
+        mint: position.mint,
+        pool: position.pool,
+        liquidityUsd,
+        solAmount: entrySol,
+        usdAmount: entryUsd,
+        priceImpactBps: position.entryImpactBps,
+        router: position.router,
+        openCount: this.openPositions.length,
+        maxConcurrent: this.deps.config.maxConcurrent,
+        walletPublicKey: this.deps.config.walletPublicKey
+      }));
+    }
+
+    await this.persist();
+    return opened;
+  }
+
+  async pollOpenPositions(): Promise<number> {
+    if (this.openPositions.length === 0) return 0;
+    const remaining: OpenShadowPosition[] = [];
+    let closedCount = 0;
+
+    for (const pos of this.openPositions) {
+      let outcome;
+      try {
+        outcome = await this.deps.jupiter.quoteOrder({
+          inputMint: pos.mint,
+          outputMint: WSOL_MINT,
+          amountRaw: pos.entryTokensRaw,
+          slippageBps: this.deps.config.slippageBps
+        });
+      } catch {
+        // Transient network hiccup keeps the position open for the next 4s poll.
+        remaining.push(pos);
+        continue;
+      }
+
+      const checkMs = this.now();
+      this.rollUtcDay(checkMs);
+
+      if (outcome.status === 'no_route') {
+        const misses = pos.consecutiveNoRoute + 1;
+        if (misses >= this.deps.config.rugNoRouteConfirmPolls) {
+          closedCount++;
+          await this.closePosition(pos, 'RUG_NO_ROUTE', '0', null, checkMs, remaining.length);
+          continue;
+        }
+        remaining.push({ ...pos, consecutiveNoRoute: misses, lastCheckedAtMs: checkMs });
+        continue;
+      }
+
+      const outLamports = Number(outcome.quote.outAmountRaw);
+      const inLamports = Number(pos.entrySolLamports);
+      const netFraction = (outLamports - inLamports) / inLamports;
+      const returnPct = netFraction * 100;
+      const peakReturnPct = Math.max(pos.peakReturnPct, returnPct);
+      const troughReturnPct = Math.min(pos.troughReturnPct, returnPct);
+
+      let exitReason: ShadowExitReason | null = null;
+      if (netFraction <= -this.deps.config.stopLossFraction) {
+        exitReason = 'STOP';
+      } else if (netFraction >= this.deps.config.takeProfitFraction) {
+        exitReason = 'TARGET';
+      } else if (checkMs >= pos.deadlineMs) {
+        exitReason = 'MAX_HOLD';
+      }
+
+      if (exitReason !== null) {
+        closedCount++;
+        await this.closePosition(
+          { ...pos, peakReturnPct, troughReturnPct, lastReturnPct: returnPct, lastCheckedAtMs: checkMs },
+          exitReason,
+          outcome.quote.outAmountRaw,
+          outcome.quote.priceImpactBps,
+          checkMs,
+          remaining.length
+        );
+      } else {
+        remaining.push({
+          ...pos,
+          peakReturnPct,
+          troughReturnPct,
+          lastReturnPct: returnPct,
+          lastCheckedAtMs: checkMs,
+          consecutiveNoRoute: 0
+        });
+      }
+    }
+
+    this.openPositions = remaining;
+    await this.persist();
+    return closedCount;
+  }
+
+  private async closePosition(
+    pos: OpenShadowPosition,
+    reason: ShadowExitReason,
+    exitSolLamports: string,
+    exitImpactBps: number | null,
+    closedAtMs: number,
+    remainingOpenGuess: number
+  ): Promise<void> {
+    const inLamports = Number(pos.entrySolLamports);
+    const outLamports = Number(exitSolLamports);
+    const netFraction = inLamports > 0 ? (outLamports - inLamports) / inLamports : -1;
+    const returnPct = netFraction * 100;
+    const pnlUsd = pos.entryUsd * netFraction;
+
+    this.rollUtcDay(closedAtMs);
+    this.stats.tradesTotal++;
+    if (pnlUsd > 0) this.stats.winsTotal++;
+    else this.stats.lossesTotal++;
+    this.stats.dailyPnlUsd += pnlUsd;
+    this.stats.cumulativePnlUsd += pnlUsd;
+
+    const trade: ClosedShadowTrade = {
+      v: 1,
+      mode: 'SHADOW',
+      id: pos.id,
+      mint: pos.mint,
+      pool: pos.pool,
+      router: pos.router,
+      openedAt: new Date(pos.openedAtMs).toISOString(),
+      closedAt: new Date(closedAtMs).toISOString(),
+      holdMs: Math.max(0, closedAtMs - pos.openedAtMs),
+      exitReason: reason,
+      entryLiquidityUsd: pos.entryLiquidityUsd,
+      entrySolLamports: pos.entrySolLamports,
+      exitSolLamports,
+      entryUsd: +pos.entryUsd.toFixed(4),
+      pnlUsd: +pnlUsd.toFixed(4),
+      returnPct: +returnPct.toFixed(4),
+      peakReturnPct: +Math.max(pos.peakReturnPct, returnPct).toFixed(4),
+      troughReturnPct: +Math.min(pos.troughReturnPct, returnPct).toFixed(4),
+      entryImpactBps: pos.entryImpactBps,
+      exitImpactBps
+    };
+
+    await this.deps.persistence.appendTrade(trade);
+    await this.deps.persistence.onEvent?.({
+      mode: 'shadow-exit',
+      id: trade.id,
+      mint: trade.mint,
+      exitReason: trade.exitReason,
+      holdMs: trade.holdMs,
+      returnPct: +trade.returnPct.toFixed(2),
+      pnlUsd: +trade.pnlUsd.toFixed(2),
+      dailyPnlUsd: +this.stats.dailyPnlUsd.toFixed(2),
+      cumulativePnlUsd: +this.stats.cumulativePnlUsd.toFixed(2)
+    });
+
+    await this.notifySafe(formatExitMessage({
+      mode: 'SHADOW',
+      reason: trade.exitReason,
+      mint: trade.mint,
+      holdMs: trade.holdMs,
+      returnPct: trade.returnPct,
+      pnlUsd: trade.pnlUsd,
+      dailyPnlUsd: this.stats.dailyPnlUsd,
+      cumulativePnlUsd: this.stats.cumulativePnlUsd,
+      openCount: remainingOpenGuess,
+      maxConcurrent: this.deps.config.maxConcurrent
+    }));
+
+    // Evaluate hard loss caps after realizing PnL.
+    if (!this.killSwitch.active) {
+      if (this.stats.cumulativePnlUsd <= -this.deps.config.maxCumulativeLossUsd) {
+        this.killSwitch = {
+          active: true,
+          reason: 'CUMULATIVE_LOSS_CAP',
+          triggeredAt: new Date(closedAtMs).toISOString()
+        };
+        await this.notifySafe(formatAlertMessage('AUTO KILL-SWITCH AKTIF (CUMULATIVE LOSS)', [
+          `Total PnL: $${this.stats.cumulativePnlUsd.toFixed(2)} (limit -$${this.deps.config.maxCumulativeLossUsd.toFixed(2)})`,
+          'Entry baru dihentikan otomatis sampai ditinjau manusia.'
+        ]));
+      } else if (this.stats.dailyPnlUsd <= -this.deps.config.maxDailyLossUsd) {
+        this.killSwitch = {
+          active: true,
+          reason: 'DAILY_LOSS_CAP',
+          triggeredAt: new Date(closedAtMs).toISOString()
+        };
+        await this.notifySafe(formatAlertMessage('DAILY LOSS CAP AKTIF', [
+          `Today PnL: $${this.stats.dailyPnlUsd.toFixed(2)} (limit -$${this.deps.config.maxDailyLossUsd.toFixed(2)})`,
+          'Entry baru dijeda sampai pergantian hari UTC.'
+        ]));
+      }
+    }
+  }
+}
