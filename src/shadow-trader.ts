@@ -253,7 +253,7 @@ async function main(): Promise<void> {
   if (notifier.enabled) {
     await notifier.sendHtml([
       '🤖 <b>[SHADOW] Real-Time Trader Started</b>',
-      `Rule: <code>liq >= $${Math.round(config.minLiquidityUsd).toLocaleString('en-US')} | +60s | -35%/+50%/3h</code>`,
+      `Rule: <code>liq &gt;= $${Math.round(config.minLiquidityUsd).toLocaleString('en-US')} | +60s | -35%/+50%/3h</code>`,
       `Size: <b>$${config.positionUsd.toFixed(2)}</b> | Max slots: <b>${config.maxConcurrent}</b> | Poll: <b>${args.pollSeconds}s</b>`,
       `Open: <b>${snap.openPositions.length}</b> | Cum PnL: <b>$${snap.stats.cumulativePnlUsd.toFixed(2)}</b>` +
         (config.walletPublicKey ? `\nWallet: <code>${escapeHtml(config.walletPublicKey)}</code>` : '')

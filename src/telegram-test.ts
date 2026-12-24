@@ -16,7 +16,7 @@ async function main(): Promise<void> {
   const wallet = process.env.BURNER_PUBLIC_KEY?.trim();
   const lines = [
     '🤖 <b>Memecoin Bot — Telegram Connected</b>',
-    'Rule: <code>liq >= $20,000 | stop -35% | target +50% | hold 3h</code>',
+    'Rule: <code>liq &gt;= $20,000 | stop -35% | target +50% | hold 3h</code>',
     `Time: <code>${escapeHtml(new Date().toISOString())}</code>`
   ];
   if (wallet && validSolanaAddress(wallet)) {
