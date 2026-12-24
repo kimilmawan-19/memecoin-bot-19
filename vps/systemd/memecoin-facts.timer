@@ -1,8 +1,8 @@
 [Unit]
-Description=07:45 WIB daily mint-facts refresh
+Description=6-hourly mint-facts refresh (04:00, 10:00, 16:00, 22:00 WIB)
 
 [Timer]
-OnCalendar=*-*-* 07:45:00
+OnCalendar=*-*-* 04,10,16,22:00:00
 Persistent=true
 
 [Install]

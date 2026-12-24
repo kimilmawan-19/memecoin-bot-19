@@ -10,8 +10,8 @@ JOURNAL="${JOURNAL_PATH:-data/discovered-events.jsonl}"
 LOG=data/harvest.log
 echo "--- $(date -Is) harvest start (journal: $JOURNAL) ---" >> "$LOG"
 ARGS=(src/harvest-candles.ts --journal-path "$JOURNAL" --candles-dir data/candles
-  --requests-per-minute "${HARVEST_RPM:-25}" --deadline-minutes "${HARVEST_DEADLINE_MINUTES:-150}")
-[ -n "${HARVEST_PRIORITY:-}" ] && ARGS+=(--priority "$HARVEST_PRIORITY")
+  --requests-per-minute "${HARVEST_RPM:-25}" --deadline-minutes "${HARVEST_DEADLINE_MINUTES:-150}"
+  --priority "${HARVEST_PRIORITY:-recent}")
 "$NODE" "${ARGS[@]}" >> "$LOG" 2>&1
 ex=$?
 echo "--- done exit=$ex ---" >> "$LOG"
