@@ -11,7 +11,8 @@ import {
   type JupiterExecutionPort, type SwapGuardLimits
 } from '../execution/jupiter/swap-v2-exec.ts';
 import {
-  formatAlertMessage, formatEntryMessage, formatExitMessage, type NotificationPort
+  buildEntryKeyboard, buildExitKeyboard, formatAlertMessage, formatEntryMessage,
+  formatExitMessage, type NotificationPort, type SendMessageOptions
 } from '../notifications/telegram.ts';
 
 export type LiveConfig = Readonly<{
@@ -366,10 +367,10 @@ export class LiveTraderEngine {
     this.stats.skipReasons[reason] = (this.stats.skipReasons[reason] ?? 0) + 1;
   }
 
-  private async notifySafe(html: string): Promise<void> {
+  private async notifySafe(html: string, options?: SendMessageOptions): Promise<void> {
     if (!this.deps.notifier.enabled) return;
     try {
-      await this.deps.notifier.sendHtml(html);
+      await this.deps.notifier.sendHtml(html, options);
     } catch {
       await this.deps.persistence.onEvent?.({ mode: 'live-warn', reason: 'telegram_send_failed' });
     }
@@ -714,8 +715,8 @@ export class LiveTraderEngine {
         entrySol: +entrySol.toFixed(5),
         entryTokensRaw
       });
-      await this.notifySafe(formatEntryMessage({
-        mode: 'LIVE',
+      const entryData = {
+        mode: 'LIVE' as const,
         mint: position.mint,
         pool: position.pool,
         liquidityUsd,
@@ -727,7 +728,10 @@ export class LiveTraderEngine {
         maxConcurrent: this.deps.config.maxConcurrent,
         walletPublicKey: this.deps.signer.publicKey,
         txSignature: exec.signature
-      }));
+      };
+      await this.notifySafe(formatEntryMessage(entryData), {
+        replyMarkup: buildEntryKeyboard(entryData)
+      });
     }
 
     await this.persist();
@@ -984,8 +988,8 @@ export class LiveTraderEngine {
       pnlUsd: +trade.pnlUsd.toFixed(2),
       unresolved
     });
-    await this.notifySafe(formatExitMessage({
-      mode: 'LIVE',
+    const exitData = {
+      mode: 'LIVE' as const,
       reason: trade.exitReason,
       mint: trade.mint,
       holdMs: trade.holdMs,
@@ -996,7 +1000,10 @@ export class LiveTraderEngine {
       openCount: remainingOpenCount,
       maxConcurrent: this.deps.config.maxConcurrent,
       txSignature: exitTxSignature
-    }));
+    };
+    await this.notifySafe(formatExitMessage(exitData), {
+      replyMarkup: buildExitKeyboard(exitData)
+    });
 
     if (!this.killSwitch.active) {
       if (this.stats.cumulativePnlUsd <= -this.deps.config.maxCumulativeLossUsd) {

@@ -4,9 +4,44 @@ const CHAT_ID_PATTERN = /^(?:-?[0-9]{1,20}|@[A-Za-z0-9_]{5,64})$/;
 const MAX_RESPONSE_BYTES = 64 * 1024;
 const REQUEST_TIMEOUT_MS = 10_000;
 
+export type TelegramInlineButton =
+  | Readonly<{ text: string; url: string }>
+  | Readonly<{ text: string; callback_data: string }>;
+
+export type TelegramInlineKeyboardMarkup = Readonly<{
+  inline_keyboard: readonly (readonly TelegramInlineButton[])[];
+}>;
+
+export type SendMessageOptions = Readonly<{
+  replyMarkup?: TelegramInlineKeyboardMarkup;
+}>;
+
+export type TelegramBotCommand = Readonly<{
+  command: string;
+  description: string;
+}>;
+
+export type TelegramUpdate = Readonly<{
+  update_id: number;
+  message?: Readonly<{
+    message_id: number;
+    chat: Readonly<{ id: number | string }>;
+    text?: string;
+  }>;
+  callback_query?: Readonly<{
+    id: string;
+    data?: string;
+    from: Readonly<{ id: number | string }>;
+    message?: Readonly<{
+      message_id: number;
+      chat: Readonly<{ id: number | string }>;
+    }>;
+  }>;
+}>;
+
 export interface NotificationPort {
   readonly enabled: boolean;
-  sendHtml(html: string): Promise<void>;
+  sendHtml(html: string, options?: SendMessageOptions): Promise<void>;
 }
 
 export type TelegramClientOptions = Readonly<{
@@ -30,12 +65,12 @@ export function noopNotifier(): NotificationPort {
   };
 }
 
-// Minimal, zero-dependency Telegram Bot API notifier. Errors never echo the
-// bot token, chat ID, URL, or remote payload.
+// Minimal, zero-dependency Telegram Bot API notifier + interactive polling client.
+// Errors never echo the bot token, chat ID, URL, or remote payload.
 export class TelegramNotifier implements NotificationPort {
   readonly enabled = true;
-  private readonly endpoint: string;
-  private readonly chatId: string;
+  readonly chatId: string;
+  private readonly baseUrl: string;
   private readonly fetcher: typeof fetch;
 
   constructor(options: TelegramClientOptions) {
@@ -45,28 +80,28 @@ export class TelegramNotifier implements NotificationPort {
     if (typeof options.chatId !== 'string' || !CHAT_ID_PATTERN.test(options.chatId)) {
       throw new Error('Invalid Telegram chat ID format');
     }
-    this.endpoint = `${TELEGRAM_API_ORIGIN}/bot${options.botToken}/sendMessage`;
+    this.baseUrl = `${TELEGRAM_API_ORIGIN}/bot${options.botToken}`;
     this.chatId = options.chatId;
     this.fetcher = options.fetcher ?? fetch;
   }
 
-  async sendHtml(html: string): Promise<void> {
-    if (typeof html !== 'string' || html.trim().length === 0 || html.length > 4_096) {
-      throw new Error('Invalid Telegram message payload');
-    }
+  private async callApi(
+    method: string,
+    payload: Record<string, unknown>,
+    timeoutMs = REQUEST_TIMEOUT_MS,
+    signal?: AbortSignal
+  ): Promise<unknown> {
+    const combinedSignal = signal
+      ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)])
+      : AbortSignal.timeout(timeoutMs);
     let response: Response;
     try {
-      response = await this.fetcher(this.endpoint, {
+      response = await this.fetcher(`${this.baseUrl}/${method}`, {
         method: 'POST',
         redirect: 'error',
-        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+        signal: combinedSignal,
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({
-          chat_id: this.chatId,
-          text: html,
-          parse_mode: 'HTML',
-          link_preview_options: { is_disabled: true }
-        })
+        body: JSON.stringify(payload)
       });
     } catch {
       throw new Error('Telegram API unavailable');
@@ -103,6 +138,70 @@ export class TelegramNotifier implements NotificationPort {
         (document as Record<string, unknown>).ok !== true) {
       throw new Error('Telegram API request rejected');
     }
+    return (document as Record<string, unknown>).result;
+  }
+
+  async sendHtml(html: string, options: SendMessageOptions = {}): Promise<void> {
+    if (typeof html !== 'string' || html.trim().length === 0 || html.length > 4_096) {
+      throw new Error('Invalid Telegram message payload');
+    }
+    const payload: Record<string, unknown> = {
+      chat_id: this.chatId,
+      text: html,
+      parse_mode: 'HTML',
+      link_preview_options: { is_disabled: true }
+    };
+    if (options.replyMarkup) payload.reply_markup = options.replyMarkup;
+    await this.callApi('sendMessage', payload);
+  }
+
+  async editMessageHtml(
+    messageId: number,
+    html: string,
+    options: SendMessageOptions = {}
+  ): Promise<void> {
+    if (!Number.isSafeInteger(messageId) || messageId <= 0) {
+      throw new Error('Invalid Telegram message ID');
+    }
+    if (typeof html !== 'string' || html.trim().length === 0 || html.length > 4_096) {
+      throw new Error('Invalid Telegram message payload');
+    }
+    const payload: Record<string, unknown> = {
+      chat_id: this.chatId,
+      message_id: messageId,
+      text: html,
+      parse_mode: 'HTML',
+      link_preview_options: { is_disabled: true }
+    };
+    if (options.replyMarkup) payload.reply_markup = options.replyMarkup;
+    await this.callApi('editMessageText', payload);
+  }
+
+  async answerCallbackQuery(callbackQueryId: string, text?: string): Promise<void> {
+    if (typeof callbackQueryId !== 'string' || callbackQueryId.length === 0 || callbackQueryId.length > 128) {
+      return;
+    }
+    const payload: Record<string, unknown> = { callback_query_id: callbackQueryId };
+    if (text && text.length <= 180) payload.text = text;
+    await this.callApi('answerCallbackQuery', payload);
+  }
+
+  async setMyCommands(commands: readonly TelegramBotCommand[]): Promise<void> {
+    await this.callApi('setMyCommands', { commands });
+  }
+
+  async getUpdates(
+    offset: number,
+    timeoutSeconds = 25,
+    signal?: AbortSignal
+  ): Promise<readonly TelegramUpdate[]> {
+    const clampedTimeout = Math.max(0, Math.min(50, Math.floor(timeoutSeconds)));
+    const result = await this.callApi('getUpdates', {
+      offset,
+      timeout: clampedTimeout,
+      allowed_updates: ['message', 'callback_query']
+    }, (clampedTimeout + 10) * 1_000, signal);
+    return Array.isArray(result) ? result as TelegramUpdate[] : [];
   }
 }
 
@@ -113,6 +212,19 @@ export function createTelegramNotifierFromEnv(
   const botToken = env.TELEGRAM_BOT_TOKEN?.trim();
   const chatId = env.TELEGRAM_CHAT_ID?.trim();
   if (!botToken && !chatId) return noopNotifier();
+  if (!botToken || !chatId) {
+    throw new Error('Both TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID must be set together');
+  }
+  return new TelegramNotifier({ botToken, chatId, fetcher });
+}
+
+export function createTelegramClientFromEnv(
+  env: Readonly<Record<string, string | undefined>>,
+  fetcher?: typeof fetch
+): TelegramNotifier | null {
+  const botToken = env.TELEGRAM_BOT_TOKEN?.trim();
+  const chatId = env.TELEGRAM_CHAT_ID?.trim();
+  if (!botToken && !chatId) return null;
   if (!botToken || !chatId) {
     throw new Error('Both TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID must be set together');
   }
@@ -220,3 +332,56 @@ export function formatAlertMessage(title: string, lines: readonly string[]): str
     ...lines.map((line) => escapeHtml(line))
   ].join('\n');
 }
+
+export function buildEntryKeyboard(data: EntryNotificationData): TelegramInlineKeyboardMarkup {
+  const row1: TelegramInlineButton[] = [
+    { text: '📈 GMGN Chart', url: `https://gmgn.ai/sol/token/${encodeURIComponent(data.mint)}` },
+    { text: '🔍 Solscan', url: `https://solscan.io/token/${encodeURIComponent(data.mint)}` }
+  ];
+  if (data.txSignature) {
+    row1.push({ text: '🧾 Tx', url: `https://solscan.io/tx/${encodeURIComponent(data.txSignature)}` });
+  }
+  const row2: TelegramInlineButton[] = [];
+  if (data.walletPublicKey) {
+    row2.push({ text: '👛 Wallet', url: `https://gmgn.ai/sol/address/${encodeURIComponent(data.walletPublicKey)}` });
+  }
+  row2.push({ text: '📂 Posisi', callback_data: 'pos' });
+  row2.push({ text: '📊 Status', callback_data: 'status' });
+  return { inline_keyboard: [row1, row2] };
+}
+
+export function buildExitKeyboard(data: ExitNotificationData): TelegramInlineKeyboardMarkup {
+  const row1: TelegramInlineButton[] = [
+    { text: '📈 GMGN Chart', url: `https://gmgn.ai/sol/token/${encodeURIComponent(data.mint)}` }
+  ];
+  if (data.txSignature) {
+    row1.push({ text: '🧾 Tx', url: `https://solscan.io/tx/${encodeURIComponent(data.txSignature)}` });
+  }
+  const row2: TelegramInlineButton[] = [
+    { text: '📊 PnL', callback_data: 'pnl' },
+    { text: '📂 Posisi', callback_data: 'pos' },
+    { text: '📋 Menu', callback_data: 'menu' }
+  ];
+  return { inline_keyboard: [row1, row2] };
+}
+
+export function buildMenuKeyboard(activeView = 'menu'): TelegramInlineKeyboardMarkup {
+  const mark = (key: string, label: string): string => (activeView === key ? `• ${label}` : label);
+  return {
+    inline_keyboard: [
+      [
+        { text: mark('status', '📊 Status'), callback_data: 'status' },
+        { text: mark('pos', '📂 Posisi'), callback_data: 'pos' }
+      ],
+      [
+        { text: mark('pnl', '📈 PnL'), callback_data: 'pnl' },
+        { text: mark('trades', '🧾 Trades'), callback_data: 'trades' }
+      ],
+      [
+        { text: mark('wallet', '👛 Wallet'), callback_data: 'wallet' },
+        { text: '🔄 Refresh', callback_data: activeView === 'menu' ? 'menu' : activeView }
+      ]
+    ]
+  };
+}
+

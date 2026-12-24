@@ -5,7 +5,9 @@ import { GeckoTerminalClient } from './backtest/gecko.ts';
 import { decodeMintAuthorityState } from './enrichment/mint-facts.ts';
 import { PublicRpcClient } from './providers/solana/public-rpc.ts';
 import { JupiterSwapV2Client } from './providers/jupiter/swap-v2.ts';
-import { createTelegramNotifierFromEnv, escapeHtml } from './notifications/telegram.ts';
+import {
+  buildMenuKeyboard, createTelegramNotifierFromEnv, escapeHtml
+} from './notifications/telegram.ts';
 import {
   appendShadowTrade, DEFAULT_SHADOW_CONFIG, initialShadowState, readShadowState,
   ShadowTraderEngine, writeShadowState, type AuthorityLookupPort, type LiquidityLookupPort,
@@ -259,7 +261,7 @@ async function main(): Promise<void> {
       `Size: <b>$${config.positionUsd.toFixed(2)}</b> | Max slots: <b>${config.maxConcurrent}</b> | Poll: <b>${args.pollSeconds}s</b>`,
       `Open: <b>${snap.openPositions.length}</b> | Cum PnL: <b>$${snap.stats.cumulativePnlUsd.toFixed(2)}</b>` +
         (config.walletPublicKey ? `\nWallet: <code>${escapeHtml(config.walletPublicKey)}</code>` : '')
-    ].join('\n')).catch(() => {});
+    ].join('\n'), { replyMarkup: buildMenuKeyboard('menu') }).catch(() => {});
   }
 
   let stopping = false;

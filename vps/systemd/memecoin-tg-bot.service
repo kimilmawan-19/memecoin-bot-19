@@ -1,0 +1,14 @@
+[Unit]
+Description=Memecoin Telegram interactive dashboard bot (read-only)
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/ubuntu/memecoin-bot
+ExecStart=/usr/bin/bash /home/ubuntu/memecoin-bot/vps/run-tg-bot.sh
+Restart=always
+RestartSec=15
+MemoryMax=128M
+
+[Install]
+WantedBy=default.target

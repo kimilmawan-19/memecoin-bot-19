@@ -5,7 +5,8 @@ import { validSolanaAddress } from '../core/address.ts';
 import type { JupiterQuotePort } from '../providers/jupiter/swap-v2.ts';
 import { WSOL_MINT } from '../providers/jupiter/swap-v2.ts';
 import {
-  formatAlertMessage, formatEntryMessage, formatExitMessage, type NotificationPort
+  buildEntryKeyboard, buildExitKeyboard, formatAlertMessage, formatEntryMessage,
+  formatExitMessage, type NotificationPort, type SendMessageOptions
 } from '../notifications/telegram.ts';
 
 export type MintAuthorityState = Readonly<{
@@ -331,10 +332,10 @@ export class ShadowTraderEngine {
     this.stats.skipReasons[reason] = (this.stats.skipReasons[reason] ?? 0) + 1;
   }
 
-  private async notifySafe(html: string): Promise<void> {
+  private async notifySafe(html: string, options?: SendMessageOptions): Promise<void> {
     if (!this.deps.notifier.enabled) return;
     try {
-      await this.deps.notifier.sendHtml(html);
+      await this.deps.notifier.sendHtml(html, options);
     } catch {
       await this.deps.persistence.onEvent?.({
         mode: 'shadow-warn',
@@ -564,8 +565,8 @@ export class ShadowTraderEngine {
         entryImpactBps: position.entryImpactBps,
         openPositions: this.openPositions.length
       });
-      await this.notifySafe(formatEntryMessage({
-        mode: 'SHADOW',
+      const entryData = {
+        mode: 'SHADOW' as const,
         mint: position.mint,
         pool: position.pool,
         liquidityUsd,
@@ -576,7 +577,10 @@ export class ShadowTraderEngine {
         openCount: this.openPositions.length,
         maxConcurrent: this.deps.config.maxConcurrent,
         walletPublicKey: this.deps.config.walletPublicKey
-      }));
+      };
+      await this.notifySafe(formatEntryMessage(entryData), {
+        replyMarkup: buildEntryKeyboard(entryData)
+      });
     }
 
     await this.persist();
@@ -717,8 +721,8 @@ export class ShadowTraderEngine {
       cumulativePnlUsd: +this.stats.cumulativePnlUsd.toFixed(2)
     });
 
-    await this.notifySafe(formatExitMessage({
-      mode: 'SHADOW',
+    const exitData = {
+      mode: 'SHADOW' as const,
       reason: trade.exitReason,
       mint: trade.mint,
       holdMs: trade.holdMs,
@@ -728,7 +732,10 @@ export class ShadowTraderEngine {
       cumulativePnlUsd: this.stats.cumulativePnlUsd,
       openCount: remainingOpenGuess,
       maxConcurrent: this.deps.config.maxConcurrent
-    }));
+    };
+    await this.notifySafe(formatExitMessage(exitData), {
+      replyMarkup: buildExitKeyboard(exitData)
+    });
 
     // Evaluate hard loss caps after realizing PnL.
     if (!this.killSwitch.active) {

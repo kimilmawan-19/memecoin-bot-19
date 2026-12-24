@@ -10,7 +10,9 @@ import { PublicRpcClient } from './providers/solana/public-rpc.ts';
 import { SolanaTxRpcClient } from './providers/solana/tx-rpc.ts';
 import { JupiterSwapV2Client } from './providers/jupiter/swap-v2.ts';
 import { JupiterSwapV2Executor } from './execution/jupiter/swap-v2-exec.ts';
-import { createTelegramNotifierFromEnv, escapeHtml } from './notifications/telegram.ts';
+import {
+  buildMenuKeyboard, createTelegramNotifierFromEnv, escapeHtml
+} from './notifications/telegram.ts';
 import { loadBurnerSigner } from './wallet/burner.ts';
 import {
   appendLiveTrade, DEFAULT_LIVE_CONFIG, initialLiveState, LiveTraderEngine,
@@ -273,7 +275,7 @@ async function main(): Promise<void> {
       `Size: <b>$${config.positionUsd.toFixed(2)}</b> | Slots: <b>${config.maxConcurrent}</b> | Poll: <b>${args.pollSeconds}s</b>`,
       `Wallet: <code>${escapeHtml(signer.publicKey)}</code> (<b>${solBalance.toFixed(4)} SOL</b>)`,
       `Kill-switch: daily <code>-$${config.maxDailyLossUsd}</code> | total <code>-$${config.maxCumulativeLossUsd}</code>`
-    ].join('\n')).catch(() => {});
+    ].join('\n'), { replyMarkup: buildMenuKeyboard('menu') }).catch(() => {});
   }
 
   let stopping = false;
