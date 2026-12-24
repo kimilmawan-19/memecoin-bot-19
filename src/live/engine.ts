@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { appendFile, mkdir, open, readFile, rename, rm } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import { validSolanaAddress } from '../core/address.ts';
-import type { MintAccountSource, PoolLiquiditySource } from '../enrichment/mint-facts.ts';
+import type { AuthorityLookupPort, LiquidityLookupPort } from '../shadow/engine.ts';
 import { WSOL_MINT, type JupiterQuotePort } from '../providers/jupiter/swap-v2.ts';
 import type { WalletTxRpcPort } from '../providers/solana/tx-rpc.ts';
 import type { BurnerSigner } from '../wallet/burner.ts';
@@ -42,9 +42,9 @@ export type LiveConfig = Readonly<{
 export const DEFAULT_LIVE_CONFIG: LiveConfig = Object.freeze({
   minLiquidityUsd: 20_000,
   entryDelayMs: 60_000,
-  maxEntryAgeMs: 5 * 60_000,
-  liquidityRetryDelayMs: 30_000,
-  maxLiquidityRetries: 2,
+  maxEntryAgeMs: 10 * 60_000,
+  liquidityRetryDelayMs: 60_000,
+  maxLiquidityRetries: 5,
   positionUsd: 3,
   maxPositionUsdCeiling: 10,
   minSolReserveLamports: 20_000_000n, // 0.02 SOL always kept for gas/rent/exits
@@ -171,8 +171,8 @@ export interface LivePersistence {
 export type LiveEngineDeps = Readonly<{
   config: LiveConfig;
   signer: BurnerSigner;
-  authorities: MintAccountSource;
-  liquidity: PoolLiquiditySource;
+  authorities: AuthorityLookupPort;
+  liquidity: LiquidityLookupPort;
   quoteClient: JupiterQuotePort;
   executor: JupiterExecutionPort;
   rpc: WalletTxRpcPort;

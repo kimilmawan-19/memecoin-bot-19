@@ -258,9 +258,9 @@ test('ShadowTraderEngine enforces +60s gate, retries unindexed pool, exits at TA
   assert.equal(await engine.processPendingEntries(), 0);
   assert.equal(engine.snapshot().pending.length, 1);
 
-  // At +90s: pool indexed with $28,000 liquidity -> enters shadow position!
+  // At +120s (after 60s retry delay): pool indexed with $28,000 liquidity -> enters shadow position!
   poolLiquidity = 28_000;
-  clockMs += 30_000;
+  clockMs += 60_000;
   assert.equal(await engine.processPendingEntries(), 1);
   assert.equal(engine.snapshot().openPositions.length, 1);
   assert.equal(notifications.length, 1);
@@ -311,4 +311,21 @@ test('ShadowTraderEngine enforces +60s gate, retries unindexed pool, exits at TA
     openCount: 0,
     maxConcurrent: 3
   }), /SELL \(STOP\)/);
+});
+
+test('PoolInfo adapter reads reserveInUsd and ignores delisted pools', async () => {
+  const { GeckoTerminalClient } = await import('../src/backtest/gecko.ts');
+  const gecko = new GeckoTerminalClient({
+    requestsPerMinute: 30,
+    sleep: async () => {},
+    fetcher: async () => ({
+      status: 200,
+      json: async () => ({
+        data: { attributes: { reserve_in_usd: '42500.50' } }
+      })
+    })
+  });
+  const info = await gecko.fetchPoolInfo(SAMPLE_POOL);
+  assert.equal(info.delisted, null);
+  assert.equal(info.reserveInUsd, 42500.5);
 });

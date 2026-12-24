@@ -2,12 +2,24 @@ import { randomUUID } from 'node:crypto';
 import { appendFile, mkdir, open, readFile, rename, rm } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import { validSolanaAddress } from '../core/address.ts';
-import type { MintAccountSource, PoolLiquiditySource } from '../enrichment/mint-facts.ts';
 import type { JupiterQuotePort } from '../providers/jupiter/swap-v2.ts';
 import { WSOL_MINT } from '../providers/jupiter/swap-v2.ts';
 import {
   formatAlertMessage, formatEntryMessage, formatExitMessage, type NotificationPort
 } from '../notifications/telegram.ts';
+
+export type MintAuthorityState = Readonly<{
+  mintAuthorityRevoked: boolean;
+  freezeAuthorityRevoked: boolean;
+}>;
+
+export interface AuthorityLookupPort {
+  fetchMintAuthorities(mints: readonly string[]): Promise<ReadonlyMap<string, MintAuthorityState>>;
+}
+
+export interface LiquidityLookupPort {
+  fetchPoolLiquidityUsd(pool: string): Promise<number | null>;
+}
 
 export type ShadowConfig = Readonly<{
   minLiquidityUsd: number;
@@ -31,9 +43,9 @@ export type ShadowConfig = Readonly<{
 export const DEFAULT_SHADOW_CONFIG: ShadowConfig = Object.freeze({
   minLiquidityUsd: 20_000,
   entryDelayMs: 60_000,
-  maxEntryAgeMs: 5 * 60_000,
-  liquidityRetryDelayMs: 30_000,
-  maxLiquidityRetries: 2,
+  maxEntryAgeMs: 10 * 60_000,
+  liquidityRetryDelayMs: 60_000,
+  maxLiquidityRetries: 5,
   positionUsd: 3,
   slippageBps: 250,
   maxEntryImpactBps: 500,
@@ -141,8 +153,8 @@ export interface ShadowPersistence {
 
 export type ShadowEngineDeps = Readonly<{
   config: ShadowConfig;
-  authorities: MintAccountSource;
-  liquidity: PoolLiquiditySource;
+  authorities: AuthorityLookupPort;
+  liquidity: LiquidityLookupPort;
   jupiter: JupiterQuotePort;
   notifier: NotificationPort;
   persistence: ShadowPersistence;

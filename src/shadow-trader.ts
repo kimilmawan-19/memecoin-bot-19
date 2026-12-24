@@ -2,13 +2,14 @@ import { open, readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { validSolanaAddress } from './core/address.ts';
 import { GeckoTerminalClient } from './backtest/gecko.ts';
-import { decodeMintAuthorityState, type MintAccountSource, type PoolLiquiditySource } from './enrichment/mint-facts.ts';
+import { decodeMintAuthorityState } from './enrichment/mint-facts.ts';
 import { PublicRpcClient } from './providers/solana/public-rpc.ts';
 import { JupiterSwapV2Client } from './providers/jupiter/swap-v2.ts';
 import { createTelegramNotifierFromEnv, escapeHtml } from './notifications/telegram.ts';
 import {
   appendShadowTrade, DEFAULT_SHADOW_CONFIG, initialShadowState, readShadowState,
-  ShadowTraderEngine, writeShadowState, type ShadowConfig
+  ShadowTraderEngine, writeShadowState, type AuthorityLookupPort, type LiquidityLookupPort,
+  type ShadowConfig
 } from './shadow/engine.ts';
 
 const defaultJournalPath = fileURLToPath(new URL('../data/discovered-events.jsonl', import.meta.url));
@@ -92,7 +93,7 @@ function parseArgs(argv: readonly string[]): CliArgs {
   };
 }
 
-function makeRpcAuthoritySource(rpc: PublicRpcClient): MintAccountSource {
+function makeRpcAuthoritySource(rpc: PublicRpcClient): AuthorityLookupPort {
   return {
     async fetchMintAuthorities(mints) {
       const result = new Map<string, Readonly<{ mintAuthorityRevoked: boolean; freezeAuthorityRevoked: boolean }>>();
@@ -114,11 +115,12 @@ function makeRpcAuthoritySource(rpc: PublicRpcClient): MintAccountSource {
   };
 }
 
-function makeGeckoLiquiditySource(gecko: GeckoTerminalClient): PoolLiquiditySource {
+function makeGeckoLiquiditySource(gecko: GeckoTerminalClient): LiquidityLookupPort {
   return {
     async fetchPoolLiquidityUsd(pool) {
       const info = await gecko.fetchPoolInfo(pool);
-      return info.status === 'ok' ? info.reserveUsd : null;
+      if (info.delisted === true) return null;
+      return info.reserveInUsd;
     }
   };
 }

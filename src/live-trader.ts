@@ -4,7 +4,8 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { validSolanaAddress } from './core/address.ts';
 import { GeckoTerminalClient } from './backtest/gecko.ts';
-import { decodeMintAuthorityState, type MintAccountSource, type PoolLiquiditySource } from './enrichment/mint-facts.ts';
+import { decodeMintAuthorityState } from './enrichment/mint-facts.ts';
+import type { AuthorityLookupPort, LiquidityLookupPort } from './shadow/engine.ts';
 import { PublicRpcClient } from './providers/solana/public-rpc.ts';
 import { SolanaTxRpcClient } from './providers/solana/tx-rpc.ts';
 import { JupiterSwapV2Client } from './providers/jupiter/swap-v2.ts';
@@ -98,7 +99,7 @@ function parseArgs(argv: readonly string[]): CliArgs {
   };
 }
 
-function makeRpcAuthoritySource(rpc: PublicRpcClient): MintAccountSource {
+function makeRpcAuthoritySource(rpc: PublicRpcClient): AuthorityLookupPort {
   return {
     async fetchMintAuthorities(mints) {
       const result = new Map<string, Readonly<{ mintAuthorityRevoked: boolean; freezeAuthorityRevoked: boolean }>>();
@@ -120,11 +121,12 @@ function makeRpcAuthoritySource(rpc: PublicRpcClient): MintAccountSource {
   };
 }
 
-function makeGeckoLiquiditySource(gecko: GeckoTerminalClient): PoolLiquiditySource {
+function makeGeckoLiquiditySource(gecko: GeckoTerminalClient): LiquidityLookupPort {
   return {
     async fetchPoolLiquidityUsd(pool) {
       const info = await gecko.fetchPoolInfo(pool);
-      return info.status === 'ok' ? info.reserveUsd : null;
+      if (info.delisted === true) return null;
+      return info.reserveInUsd;
     }
   };
 }
