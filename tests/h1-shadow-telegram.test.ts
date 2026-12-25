@@ -329,3 +329,118 @@ test('PoolInfo adapter reads reserveInUsd and ignores delisted pools', async () 
   assert.equal(info.delisted, null);
   assert.equal(info.reserveInUsd, 42500.5);
 });
+
+test('Shadow entry captures observe-only Gecko m5 telemetry and round-trip spread without blocking', async () => {
+  const { GeckoTerminalClient } = await import('../src/backtest/gecko.ts');
+  const gecko = new GeckoTerminalClient({
+    requestsPerMinute: 30,
+    sleep: async () => {},
+    fetcher: async () => ({
+      status: 200,
+      json: async () => ({
+        data: {
+          attributes: {
+            reserve_in_usd: '31200.5',
+            fdv_usd: '250000',
+            market_cap_usd: '210000',
+            volume_usd: { m5: '18500.25' },
+            transactions: { m5: { buys: 42, sells: 19 } },
+            price_change_percentage: { m5: '-4.75' }
+          }
+        }
+      })
+    })
+  });
+  const info = await gecko.fetchPoolInfo(SAMPLE_POOL);
+  assert.equal(info.fdvUsd, 250000);
+  assert.equal(info.marketCapUsd, 210000);
+  assert.equal(info.volumeM5Usd, 18500.25);
+  assert.equal(info.buysM5, 42);
+  assert.equal(info.sellsM5, 19);
+  assert.equal(info.priceChangeM5Pct, -4.75);
+
+  let clockMs = Date.parse('2026-12-25T02:00:00.000Z');
+  const closedTrades: ClosedShadowTrade[] = [];
+  let quoteCall = 0;
+  const engine = new ShadowTraderEngine({
+    config: DEFAULT_SHADOW_CONFIG,
+    now: () => clockMs,
+    authorities: {
+      async fetchMintAuthorities(mints) {
+        return new Map(mints.map((m) => [m, { mintAuthorityRevoked: true, freezeAuthorityRevoked: true }]));
+      }
+    },
+    liquidity: {
+      async fetchPoolLiquidityUsd() { return 31200.5; },
+      async fetchPoolEntrySnapshot() {
+        return {
+          liquidityUsd: 31200.5,
+          telemetry: {
+            fdvUsd: info.fdvUsd,
+            marketCapUsd: info.marketCapUsd,
+            volumeM5Usd: info.volumeM5Usd,
+            buysM5: info.buysM5,
+            sellsM5: info.sellsM5,
+            priceChangeM5Pct: info.priceChangeM5Pct
+          }
+        };
+      }
+    },
+    jupiter: {
+      async solPriceUsd() { return 60; },
+      async quoteOrder(params) {
+        quoteCall++;
+        if (params.inputMint === WSOL_MINT) {
+          return {
+            status: 'ok',
+            quote: {
+              inputMint: WSOL_MINT, outputMint: params.outputMint,
+              inAmountRaw: params.amountRaw, outAmountRaw: '1000000',
+              inUsdValue: 3, outUsdValue: 2.98, priceImpactBps: 50, feeBps: 50, router: 'metis'
+            }
+          };
+        }
+        // First SELL quote is the observe-only round-trip probe (-2% = 200bps spread).
+        // Second SELL quote triggers TARGET (+50%).
+        const outAmountRaw = quoteCall === 2 ? '49000000' : '75000000';
+        return {
+          status: 'ok',
+          quote: {
+            inputMint: params.inputMint, outputMint: WSOL_MINT,
+            inAmountRaw: params.amountRaw, outAmountRaw,
+            inUsdValue: 3, outUsdValue: 3, priceImpactBps: 40, feeBps: 50, router: 'metis'
+          }
+        };
+      }
+    },
+    notifier: { enabled: false, async sendHtml() {} },
+    persistence: {
+      async saveState() {},
+      async appendTrade(trade) { closedTrades.push(trade); }
+    }
+  }, initialShadowState(clockMs));
+
+  await engine.ingestJournalChunk([JSON.stringify({
+    v: 1,
+    kind: 'PUMPSWAP_MIGRATED',
+    sourceId: 'pumpfun',
+    mint: SAMPLE_MINT_2,
+    pool: SAMPLE_POOL,
+    slot: 1,
+    occurredAt: new Date(clockMs).toISOString(),
+    evidenceId: `solana:${'4'.repeat(88)}:outer-1`,
+    loggedAt: new Date(clockMs).toISOString()
+  })], 100);
+  clockMs += 60_000;
+  assert.equal(await engine.processPendingEntries(), 1);
+  const open = engine.snapshot().openPositions[0];
+  assert.equal(open.entryTelemetry?.buysM5, 42);
+  assert.equal(open.entryTelemetry?.sellsM5, 19);
+  assert.equal(open.entryTelemetry?.roundTripSpreadBps, 200);
+  assert.equal(open.entryTelemetry?.roundTripSellNoRoute, false);
+
+  clockMs += 4_000;
+  assert.equal(await engine.pollOpenPositions(), 1);
+  assert.equal(closedTrades[0].entryTelemetry?.fdvUsd, 250000);
+  assert.equal(closedTrades[0].entryTelemetry?.roundTripSpreadBps, 200);
+});

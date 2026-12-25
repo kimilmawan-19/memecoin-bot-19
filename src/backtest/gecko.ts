@@ -178,19 +178,48 @@ export class GeckoTerminalClient {
   }
 }
 
-export type PoolInfo = Readonly<{ reserveInUsd: number | null; delisted: boolean | null }>;
+export type PoolInfo = Readonly<{
+  reserveInUsd: number | null;
+  delisted: boolean | null;
+  fdvUsd?: number | null;
+  marketCapUsd?: number | null;
+  volumeM5Usd?: number | null;
+  buysM5?: number | null;
+  sellsM5?: number | null;
+  priceChangeM5Pct?: number | null;
+}>;
+
+function parseOptionalNumber(raw: unknown, allowNegative = false): number | null {
+  const num = typeof raw === 'number' ? raw : typeof raw === 'string' ? Number(raw) : Number.NaN;
+  if (!Number.isFinite(num)) return null;
+  if (!allowNegative && num < 0) return null;
+  return num;
+}
 
 export function parsePoolInfoPayload(payload: unknown): PoolInfo {
   const root = payload as Record<string, unknown> | null;
   const data = root?.data as Record<string, unknown> | undefined;
   const attributes = data?.attributes as Record<string, unknown> | undefined;
   if (!attributes) return { reserveInUsd: null, delisted: null };
-  const rawReserve = attributes.reserve_in_usd;
-  const reserve = typeof rawReserve === 'number' ? rawReserve
-    : typeof rawReserve === 'string' ? Number(rawReserve) : Number.NaN;
+  const volumeUsd = attributes.volume_usd as Record<string, unknown> | undefined;
+  const txns = attributes.transactions as Record<string, unknown> | undefined;
+  const txnsM5 = txns?.m5 as Record<string, unknown> | undefined;
+  const priceChange = attributes.price_change_percentage as Record<string, unknown> | undefined;
+  const fdvUsd = parseOptionalNumber(attributes.fdv_usd);
+  const marketCapUsd = parseOptionalNumber(attributes.market_cap_usd);
+  const volumeM5Usd = parseOptionalNumber(volumeUsd?.m5);
+  const buysM5 = parseOptionalNumber(txnsM5?.buys);
+  const sellsM5 = parseOptionalNumber(txnsM5?.sells);
+  const priceChangeM5Pct = parseOptionalNumber(priceChange?.m5, true);
   return {
-    reserveInUsd: Number.isFinite(reserve) && reserve >= 0 ? reserve : null,
-    delisted: typeof attributes.is_pool_delist === 'boolean' ? attributes.is_pool_delist : null
+    reserveInUsd: parseOptionalNumber(attributes.reserve_in_usd),
+    delisted: typeof attributes.is_pool_delist === 'boolean' ? attributes.is_pool_delist : null,
+    ...(fdvUsd !== null ? { fdvUsd } : {}),
+    ...(marketCapUsd !== null ? { marketCapUsd } : {}),
+    ...(volumeM5Usd !== null ? { volumeM5Usd } : {}),
+    ...(buysM5 !== null ? { buysM5 } : {}),
+    ...(sellsM5 !== null ? { sellsM5 } : {}),
+    ...(priceChangeM5Pct !== null ? { priceChangeM5Pct } : {})
   };
 }
 

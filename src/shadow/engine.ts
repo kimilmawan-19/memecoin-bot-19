@@ -18,8 +18,23 @@ export interface AuthorityLookupPort {
   fetchMintAuthorities(mints: readonly string[]): Promise<ReadonlyMap<string, MintAuthorityState>>;
 }
 
+export type EntryTelemetry = Readonly<{
+  fdvUsd?: number | null;
+  marketCapUsd?: number | null;
+  volumeM5Usd?: number | null;
+  buysM5?: number | null;
+  sellsM5?: number | null;
+  priceChangeM5Pct?: number | null;
+  roundTripSpreadBps?: number | null;
+  roundTripSellNoRoute?: boolean | null;
+}>;
+
 export interface LiquidityLookupPort {
   fetchPoolLiquidityUsd(pool: string): Promise<number | null>;
+  fetchPoolEntrySnapshot?(pool: string): Promise<Readonly<{
+    liquidityUsd: number | null;
+    telemetry: EntryTelemetry;
+  }>>;
 }
 
 export type ShadowConfig = Readonly<{
@@ -91,6 +106,7 @@ export type OpenShadowPosition = Readonly<{
   lastReturnPct: number;
   lastCheckedAtMs: number;
   consecutiveNoRoute: number;
+  entryTelemetry?: EntryTelemetry;
 }>;
 
 export type ShadowExitReason = 'TARGET' | 'STOP' | 'MAX_HOLD' | 'RUG_NO_ROUTE';
@@ -116,6 +132,7 @@ export type ClosedShadowTrade = Readonly<{
   troughReturnPct: number;
   entryImpactBps: number | null;
   exitImpactBps: number | null;
+  entryTelemetry?: EntryTelemetry;
 }>;
 
 export type ShadowStats = Readonly<{
@@ -466,8 +483,15 @@ export class ShadowTraderEngine {
 
       // 2. Check pool liquidity >= $20,000 (retry briefly if freshly graduated pool is not indexed yet).
       let liquidityUsd: number | null = null;
+      let poolTelemetry: EntryTelemetry = {};
       try {
-        liquidityUsd = await this.deps.liquidity.fetchPoolLiquidityUsd(candidate.pool);
+        if (this.deps.liquidity.fetchPoolEntrySnapshot) {
+          const snap = await this.deps.liquidity.fetchPoolEntrySnapshot(candidate.pool);
+          liquidityUsd = snap.liquidityUsd;
+          poolTelemetry = snap.telemetry;
+        } else {
+          liquidityUsd = await this.deps.liquidity.fetchPoolLiquidityUsd(candidate.pool);
+        }
       } catch {
         if (candidate.liquidityRetries < this.deps.config.maxLiquidityRetries) {
           this.pending.push({
@@ -531,6 +555,35 @@ export class ShadowTraderEngine {
         continue;
       }
 
+      // Observe-only round-trip SELL quote (never blocks entry).
+      let roundTripSpreadBps: number | null = null;
+      let roundTripSellNoRoute: boolean | null = null;
+      try {
+        const probeOutcome = await this.deps.jupiter.quoteOrder({
+          inputMint: candidate.mint,
+          outputMint: WSOL_MINT,
+          amountRaw: quote.outAmountRaw,
+          slippageBps: this.deps.config.slippageBps
+        });
+        if (probeOutcome.status === 'ok') {
+          const inLamports = Number(quote.inAmountRaw);
+          const outLamports = Number(probeOutcome.quote.outAmountRaw);
+          if (inLamports > 0 && Number.isFinite(outLamports)) {
+            roundTripSpreadBps = Math.round(((inLamports - outLamports) / inLamports) * 10_000);
+          }
+          roundTripSellNoRoute = false;
+        } else {
+          roundTripSellNoRoute = true;
+        }
+      } catch {
+        // telemetry failure must never affect trading
+      }
+      const entryTelemetry: EntryTelemetry = {
+        ...poolTelemetry,
+        roundTripSpreadBps,
+        roundTripSellNoRoute
+      };
+
       const openedAtMs = this.now();
       const entrySol = Number(quote.inAmountRaw) / 1_000_000_000;
       const entryUsd = entrySol * solPriceUsd;
@@ -552,7 +605,8 @@ export class ShadowTraderEngine {
         troughReturnPct: 0,
         lastReturnPct: 0,
         lastCheckedAtMs: openedAtMs,
-        consecutiveNoRoute: 0
+        consecutiveNoRoute: 0,
+        entryTelemetry
       };
       this.openPositions.push(position);
       opened++;
@@ -568,6 +622,7 @@ export class ShadowTraderEngine {
         entrySol: +entrySol.toFixed(5),
         entryTokensRaw: position.entryTokensRaw,
         entryImpactBps: position.entryImpactBps,
+        entryTelemetry,
         openPositions: this.openPositions.length
       });
       const entryData = {
@@ -710,7 +765,8 @@ export class ShadowTraderEngine {
       peakReturnPct: +Math.max(pos.peakReturnPct, returnPct).toFixed(4),
       troughReturnPct: +Math.min(pos.troughReturnPct, returnPct).toFixed(4),
       entryImpactBps: pos.entryImpactBps,
-      exitImpactBps
+      exitImpactBps,
+      ...(pos.entryTelemetry ? { entryTelemetry: pos.entryTelemetry } : {})
     };
 
     await this.deps.persistence.appendTrade(trade);

@@ -125,6 +125,21 @@ function makeGeckoLiquiditySource(gecko: GeckoTerminalClient): LiquidityLookupPo
       const info = await gecko.fetchPoolInfo(pool);
       if (info.delisted === true) return null;
       return info.reserveInUsd;
+    },
+    async fetchPoolEntrySnapshot(pool) {
+      const info = await gecko.fetchPoolInfo(pool);
+      if (info.delisted === true) return { liquidityUsd: null, telemetry: {} };
+      return {
+        liquidityUsd: info.reserveInUsd,
+        telemetry: {
+          fdvUsd: info.fdvUsd ?? null,
+          marketCapUsd: info.marketCapUsd ?? null,
+          volumeM5Usd: info.volumeM5Usd ?? null,
+          buysM5: info.buysM5 ?? null,
+          sellsM5: info.sellsM5 ?? null,
+          priceChangeM5Pct: info.priceChangeM5Pct ?? null
+        }
+      };
     }
   };
 }
