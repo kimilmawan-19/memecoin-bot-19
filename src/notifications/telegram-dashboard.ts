@@ -484,7 +484,7 @@ export type WatchdogConfig = Readonly<{
 }>;
 
 export const DEFAULT_WATCHDOG_CONFIG: WatchdogConfig = Object.freeze({
-  staleCheckpointSec: 300,
+  staleCheckpointSec: 1_200, // 20m: checkpoint only advances on graduation/reconcile events
   lowSolThreshold: 0.04,
   lowSolCooldownMs: 6 * 3_600_000
 });

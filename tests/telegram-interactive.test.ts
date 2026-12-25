@@ -287,11 +287,19 @@ test('Telegram eval view, pause/resume controls, daily digest, and watchdog aler
   assert.equal(shouldSendDailyDigest(null, Date.parse('2026-12-25T02:00:00.000Z'), 8).send, false);
   assert.match(renderDailyDigest(snap, nowMs).html, /Daily Digest/);
 
-  // Watchdog alerts: stale checkpoint + low SOL + cooldown + recovery
+  // Watchdog alerts: 6m quiet gap must NOT trigger alert under 20m threshold
   const emptyState = { staleAlertActive: false, lowSolAlertActive: false, lowSolLastSentAtMs: 0 };
+  const quietSnap: DashboardSnapshot = {
+    ...snap,
+    discovery: { committedSlot: 1, updatedAt: new Date(nowMs - 360_000).toISOString() },
+    walletSolBalance: 0.1
+  };
+  assert.equal(evaluateWatchdogAlerts(quietSnap, emptyState, DEFAULT_WATCHDOG_CONFIG, nowMs).alerts.length, 0);
+
+  // Stale checkpoint (>20m) + low SOL + cooldown + recovery
   const badSnap: DashboardSnapshot = {
     ...snap,
-    discovery: { committedSlot: 1, updatedAt: new Date(nowMs - 400_000).toISOString() },
+    discovery: { committedSlot: 1, updatedAt: new Date(nowMs - 1_500_000).toISOString() },
     walletSolBalance: 0.02
   };
   const r1 = evaluateWatchdogAlerts(badSnap, emptyState, DEFAULT_WATCHDOG_CONFIG, nowMs);
