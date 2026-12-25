@@ -11,9 +11,9 @@ import {
   createTelegramClientFromEnv, type TelegramNotifier, type TelegramUpdate
 } from './notifications/telegram.ts';
 import {
-  DASHBOARD_COMMANDS, DEFAULT_WATCHDOG_CONFIG, evaluateWatchdogAlerts,
-  renderDailyDigest, renderDashboardView, resolveCallbackView, resolveCommandView,
-  resolveControlAction, shouldSendDailyDigest,
+  DASHBOARD_COMMANDS, DEFAULT_WATCHDOG_CONFIG, evaluateShadowMilestone,
+  evaluateWatchdogAlerts, renderDailyDigest, renderDashboardView,
+  resolveCallbackView, resolveCommandView, resolveControlAction, shouldSendDailyDigest,
   type DashboardSnapshot, type DiscoveryCheckpointSnapshot, type WatchdogState
 } from './notifications/telegram-dashboard.ts';
 
@@ -23,6 +23,7 @@ const defaultLiveStatePath = fileURLToPath(new URL('../data/live-state.json', im
 const defaultLiveTradesPath = fileURLToPath(new URL('../data/live-trades.jsonl', import.meta.url));
 const defaultCheckpointPath = fileURLToPath(new URL('../data/helius-discovery-cursors-stream.json', import.meta.url));
 const defaultPauseFlagPath = fileURLToPath(new URL('../data/pause-entries.flag', import.meta.url));
+const defaultBotStatePath = fileURLToPath(new URL('../data/tg-bot-state.json', import.meta.url));
 const DEFAULT_PUBLIC_RPC = 'https://api.mainnet-beta.solana.com';
 const MAX_JSONL_BYTES = 2 * 1024 * 1024;
 
@@ -289,12 +290,30 @@ async function main(): Promise<void> {
     await tg.sendHtml(rendered.html, { replyMarkup: rendered.replyMarkup }).catch(() => {});
   }
 
+  type PersistedBotState = {
+    lastDigestWibDay: string | null;
+    notifiedMilestones: number[];
+  };
+  const loadedState = await readJsonSafe<Partial<PersistedBotState>>(defaultBotStatePath);
+  let lastDigestWibDay: string | null =
+    typeof loadedState?.lastDigestWibDay === 'string' ? loadedState.lastDigestWibDay : null;
+  let notifiedMilestones: number[] = Array.isArray(loadedState?.notifiedMilestones)
+    ? loadedState.notifiedMilestones.filter((m): m is number => typeof m === 'number' && Number.isFinite(m))
+    : [];
+  const saveBotState = async (): Promise<void> => {
+    await mkdir(dirname(defaultBotStatePath), { recursive: true });
+    await writeFile(
+      defaultBotStatePath,
+      `${JSON.stringify({ lastDigestWibDay, notifiedMilestones })}\n`,
+      { encoding: 'utf8', mode: 0o600 }
+    );
+  };
+
   let watchdogState: WatchdogState = {
     staleAlertActive: false,
     lowSolAlertActive: false,
     lowSolLastSentAtMs: 0
   };
-  let lastDigestWibDay: string | null = null;
   let monitorBusy = false;
 
   const monitorTimer = setInterval(() => {
@@ -309,9 +328,17 @@ async function main(): Promise<void> {
         for (const alertHtml of wd.alerts) {
           await tg.sendHtml(alertHtml).catch(() => {});
         }
+        const milestoneHit = evaluateShadowMilestone(snap, notifiedMilestones, nowMs);
+        if (milestoneHit) {
+          notifiedMilestones = [...new Set([...notifiedMilestones, milestoneHit.milestone])];
+          await saveBotState().catch(() => {});
+          await tg.sendHtml(milestoneHit.html, { replyMarkup: milestoneHit.replyMarkup }).catch(() => {});
+          writeJsonLine({ mode: 'tg-bot-milestone', milestone: milestoneHit.milestone, trades: snap.shadowTrades.length });
+        }
         const digestCheck = shouldSendDailyDigest(lastDigestWibDay, nowMs, 8);
         if (digestCheck.send) {
           lastDigestWibDay = digestCheck.wibDay;
+          await saveBotState().catch(() => {});
           const digest = renderDailyDigest(snap, nowMs);
           await tg.sendHtml(digest.html, { replyMarkup: digest.replyMarkup }).catch(() => {});
         }

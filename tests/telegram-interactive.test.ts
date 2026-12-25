@@ -4,9 +4,9 @@ import {
   buildEntryKeyboard, buildExitKeyboard, buildMenuKeyboard, TelegramNotifier
 } from '../src/notifications/telegram.ts';
 import {
-  DEFAULT_WATCHDOG_CONFIG, evaluateWatchdogAlerts, renderDailyDigest,
-  renderDashboardView, resolveCallbackView, resolveCommandView, resolveControlAction,
-  shouldSendDailyDigest, type DashboardSnapshot
+  DEFAULT_WATCHDOG_CONFIG, evaluateShadowMilestone, evaluateWatchdogAlerts,
+  renderDailyDigest, renderDashboardView, resolveCallbackView, resolveCommandView,
+  resolveControlAction, shouldSendDailyDigest, type DashboardSnapshot
 } from '../src/notifications/telegram-dashboard.ts';
 import { handleTelegramUpdate } from '../src/telegram-bot.ts';
 import {
@@ -398,5 +398,14 @@ test('Telegram eval view, pause/resume controls, daily digest, and watchdog aler
   clockMs += 60_000;
   assert.equal(await engine.processPendingEntries(), 0);
   assert.equal(engine.snapshot().stats.skipReasons.PAUSED_BY_OPERATOR, 1);
+
+  // Milestone notification triggers once per threshold and includes liquidity buckets
+  assert.equal(evaluateShadowMilestone(snap, [], nowMs, [25]), null);
+  const milestoneHit = evaluateShadowMilestone(snap, [], nowMs, [2, 25]);
+  assert.ok(milestoneHit);
+  assert.equal(milestoneHit.milestone, 2);
+  assert.match(milestoneHit.html, /Shadow Mencapai 2 Trade/);
+  assert.match(milestoneHit.html, /liq &gt;= \$28k/);
+  assert.equal(evaluateShadowMilestone(snap, [2], nowMs, [2, 25]), null);
 });
 

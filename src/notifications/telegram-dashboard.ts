@@ -541,3 +541,51 @@ export function evaluateWatchdogAlerts(
     next: { staleAlertActive, lowSolAlertActive, lowSolLastSentAtMs }
   };
 }
+
+export const SHADOW_MILESTONES: readonly number[] = Object.freeze([25, 35, 50]);
+
+export function evaluateShadowMilestone(
+  snapshot: DashboardSnapshot,
+  alreadyNotified: readonly number[],
+  nowMs: number,
+  milestones: readonly number[] = SHADOW_MILESTONES
+): Readonly<{
+  milestone: number;
+  html: string;
+  replyMarkup: TelegramInlineKeyboardMarkup;
+} | null> {
+  const trades = snapshot.shadowTrades;
+  const count = trades.length;
+  const reached = milestones.filter((m) => count >= m && !alreadyNotified.includes(m));
+  if (reached.length === 0) return null;
+  const milestone = Math.max(...reached);
+
+  const stats = computeTradeStats(trades);
+  const telemetryCount = trades.filter((t) => t.entryTelemetry !== undefined).length;
+
+  const lowLiq = trades.filter((t) => t.entryLiquidityUsd < 25_000);
+  const highLiq = trades.filter((t) => t.entryLiquidityUsd >= 28_000);
+  const fmtBucket = (rows: readonly ClosedShadowTrade[]): string => {
+    if (rows.length === 0) return 'n=0';
+    const wins = rows.filter((r) => r.pnlUsd > 0).length;
+    const pnl = rows.reduce((sum, r) => sum + r.pnlUsd, 0);
+    return `n=${rows.length}, win=${((wins / rows.length) * 100).toFixed(0)}%, ${signedUsd(pnl)}`;
+  };
+
+  const lines = [
+    `🔔 <b>[CHECKPOINT] Shadow Mencapai ${count} Trade!</b> (target ${milestone})`,
+    `• Win: <b>${stats.winPct.toFixed(1)}%</b> (${stats.wins}W / ${stats.losses}L) | PF: <b>${stats.profitFactorLabel}</b> | Total: <b>${escapeHtml(signedUsd(stats.pnlUsd))}</b>`,
+    `• Trade dengan telemetry baru: <b>${telemetryCount}/${count}</b>`,
+    `• <code>liq &lt; $25k</code>: ${escapeHtml(fmtBucket(lowLiq))}`,
+    `• <code>liq &gt;= $28k</code>: ${escapeHtml(fmtBucket(highLiq))}`,
+    '',
+    'Waktunya cek kembali &amp; evaluasi filter <code>liq</code> / <code>impact</code> / <code>roundTripSpread</code> sebelum live micro-pilot.',
+    `<i>${escapeHtml(formatWibClock(nowMs))}</i>`
+  ];
+  return {
+    milestone,
+    html: lines.join('\n'),
+    replyMarkup: buildMenuKeyboard('eval', { paused: snapshot.paused === true })
+  };
+}
+
