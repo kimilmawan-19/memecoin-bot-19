@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
-  buildEntryKeyboard, buildExitKeyboard, buildMenuKeyboard, TelegramNotifier
+  buildEntryKeyboard, buildExitKeyboard, buildMenuKeyboard, formatExitMessage,
+  TelegramNotifier
 } from '../src/notifications/telegram.ts';
 import {
   DEFAULT_WATCHDOG_CONFIG, evaluateShadowMilestone, evaluateWatchdogAlerts,
@@ -161,19 +162,22 @@ test('TelegramNotifier sends inline keyboards, edits messages, answers callbacks
     txSignature: '5'.repeat(88)
   });
   assert.equal(entryKb.inline_keyboard[0].length, 3);
-  const exitKb = buildExitKeyboard({
-    mode: 'SHADOW',
-    reason: 'TARGET',
+  const exitData = {
+    mode: 'SHADOW' as const,
+    reason: 'TARGET' as const,
     mint: SAMPLE_MINT,
     holdMs: 60_000,
     returnPct: 50,
     pnlUsd: 1.5,
+    pnlSol: 0.025,
     dailyPnlUsd: 1.5,
     cumulativePnlUsd: 1.5,
     openCount: 0,
     maxConcurrent: 3
-  });
+  };
+  const exitKb = buildExitKeyboard(exitData);
   assert.equal(exitKb.inline_keyboard.length, 2);
+  assert.match(formatExitMessage(exitData), /\+0\.0250 SOL/);
 });
 
 test('Telegram dashboard resolves commands/callbacks and renders all views safely', () => {
@@ -191,13 +195,16 @@ test('Telegram dashboard resolves commands/callbacks and renders all views safel
   const snap = makeSnapshot(nowMs);
 
   assert.match(renderDashboardView('menu', snap, nowMs).html, /Control Panel/);
+  assert.match(renderDashboardView('menu', snap, nowMs).html, /\+0\.0075 SOL/);
   assert.match(renderDashboardView('status', snap, nowMs).html, /485492580/);
   assert.match(renderDashboardView('status', snap, nowMs).html, /standby/);
   assert.match(renderDashboardView('pos', snap, nowMs).html, /\+13\.23%/);
   assert.match(renderDashboardView('pos', snap, nowMs).html, /SL-35 \/ TP\+50/);
   assert.match(renderDashboardView('pnl', snap, nowMs).html, /50\.0%/);
   assert.match(renderDashboardView('pnl', snap, nowMs).html, /1\.43/); // 1.5 / 1.05
+  assert.match(renderDashboardView('pnl', snap, nowMs).html, /\+0\.0075 SOL/);
   assert.match(renderDashboardView('trades', snap, nowMs).html, /TARGET/);
+  assert.match(renderDashboardView('trades', snap, nowMs).html, /\+0\.0250 SOL/);
   assert.match(renderDashboardView('wallet', snap, nowMs).html, /0\.098403 SOL/);
 });
 

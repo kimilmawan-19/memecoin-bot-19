@@ -119,12 +119,29 @@ function renderProgressBar(returnPct: number, stopPct = -35, targetPct = 50): st
   return `[${cells.join('')}]`;
 }
 
-function computeTradeStats(trades: readonly (ClosedShadowTrade | ClosedLiveTrade)[]): Readonly<{
+function signedSol(value: number): string {
+  const sign = value >= 0 ? '+' : '-';
+  return `${sign}${Math.abs(value).toFixed(4)} SOL`;
+}
+
+function tradePnlSol(trade: ClosedShadowTrade | ClosedLiveTrade): number {
+  const inLamports = Number(trade.entrySolLamports);
+  const outLamports = Number(trade.exitSolLamports);
+  if (!Number.isFinite(inLamports) || !Number.isFinite(outLamports)) return 0;
+  return (outLamports - inLamports) / 1_000_000_000;
+}
+
+function computeTradeStats(
+  trades: readonly (ClosedShadowTrade | ClosedLiveTrade)[],
+  utcDay?: string
+): Readonly<{
   count: number;
   wins: number;
   losses: number;
   winPct: number;
   pnlUsd: number;
+  pnlSol: number;
+  dailyPnlSol: number;
   profitFactorLabel: string;
   avgHoldMs: number;
   reasons: Readonly<Record<string, number>>;
@@ -134,10 +151,17 @@ function computeTradeStats(trades: readonly (ClosedShadowTrade | ClosedLiveTrade
   let grossWin = 0;
   let grossLoss = 0;
   let pnlUsd = 0;
+  let pnlSol = 0;
+  let dailyPnlSol = 0;
   let holdSum = 0;
   const reasons: Record<string, number> = {};
   for (const t of trades) {
+    const solDelta = tradePnlSol(t);
     pnlUsd += t.pnlUsd;
+    pnlSol += solDelta;
+    if (utcDay && t.closedAt.slice(0, 10) === utcDay) {
+      dailyPnlSol += solDelta;
+    }
     holdSum += t.holdMs;
     if (t.pnlUsd > 0) {
       wins++;
@@ -159,6 +183,8 @@ function computeTradeStats(trades: readonly (ClosedShadowTrade | ClosedLiveTrade
     losses,
     winPct,
     pnlUsd,
+    pnlSol,
+    dailyPnlSol,
     profitFactorLabel,
     avgHoldMs: count > 0 ? holdSum / count : 0,
     reasons
@@ -184,9 +210,11 @@ export function renderDashboardView(
   if (view === 'menu') {
     const sh = snapshot.shadowState;
     const lv = snapshot.liveState;
+    const shStats = computeTradeStats(snapshot.shadowTrades);
+    const lvStats = computeTradeStats(snapshot.liveTrades);
     const shOpen = sh?.openPositions.length ?? 0;
     const lvText = lv
-      ? `${lv.openPositions.length} open | ${signedUsd(lv.stats.cumulativePnlUsd)}`
+      ? `${lv.openPositions.length} open | ${signedUsd(lv.stats.cumulativePnlUsd)} (${signedSol(lvStats.pnlSol)})`
       : 'standby';
     const walletLine = snapshot.walletSolBalance !== null
       ? `👛 Burner: <b>${snapshot.walletSolBalance.toFixed(4)} SOL</b>` +
@@ -195,7 +223,7 @@ export function renderDashboardView(
     const lines = [
       '🤖 <b>Memecoin Bot — Control Panel</b>',
       ...(paused ? ['⏸ <b>ENTRY PAUSED</b> (posisi terbuka tetap dijaga)'] : []),
-      `🧪 Shadow: <b>${shOpen} open</b> | ${sh?.stats.tradesTotal ?? 0} trades | <b>${signedUsd(sh?.stats.cumulativePnlUsd ?? 0)}</b>`,
+      `🧪 Shadow: <b>${shOpen} open</b> | ${sh?.stats.tradesTotal ?? 0} trades | <b>${signedUsd(sh?.stats.cumulativePnlUsd ?? 0)}</b> (${escapeHtml(signedSol(shStats.pnlSol))})`,
       `🟢 Live: <b>${escapeHtml(lvText)}</b>`,
       walletLine,
       '',
@@ -290,8 +318,10 @@ export function renderDashboardView(
   }
 
   if (view === 'pnl') {
-    const shStats = computeTradeStats(snapshot.shadowTrades);
-    const lvStats = computeTradeStats(snapshot.liveTrades);
+    const shDay = snapshot.shadowState?.stats.utcDay ?? new Date(nowMs).toISOString().slice(0, 10);
+    const lvDay = snapshot.liveState?.stats.utcDay ?? new Date(nowMs).toISOString().slice(0, 10);
+    const shStats = computeTradeStats(snapshot.shadowTrades, shDay);
+    const lvStats = computeTradeStats(snapshot.liveTrades, lvDay);
     const formatSection = (
       title: string,
       stats: ReturnType<typeof computeTradeStats>,
@@ -307,7 +337,8 @@ export function renderDashboardView(
       rows.push(
         `• Trades: <b>${stats.count}</b> (${stats.wins}W / ${stats.losses}L) | Win: <b>${stats.winPct.toFixed(1)}%</b>`,
         `• Profit Factor: <b>${stats.profitFactorLabel}</b> | Avg hold: ${escapeHtml(formatDuration(stats.avgHoldMs))}`,
-        `• Today: <b>${escapeHtml(signedUsd(dailyPnl ?? 0))}</b> | Total: <b>${escapeHtml(signedUsd(cumPnl ?? stats.pnlUsd))}</b>`,
+        `• Today: <b>${escapeHtml(signedUsd(dailyPnl ?? 0))}</b> (${escapeHtml(signedSol(stats.dailyPnlSol))})`,
+        `• Total: <b>${escapeHtml(signedUsd(cumPnl ?? stats.pnlUsd))}</b> (${escapeHtml(signedSol(stats.pnlSol))})`,
         `• Exit: <code>${escapeHtml(reasonText)}</code>`
       );
       return rows;
@@ -361,6 +392,7 @@ export function renderDashboardView(
       '',
       `<b>Shadow Saat Ini</b>`,
       `• Trades: <b>${shStats.count}</b> | Win: <b>${shStats.winPct.toFixed(1)}%</b> | PF: <b>${shStats.profitFactorLabel}</b>`,
+      `• PnL: <b>${escapeHtml(signedUsd(shStats.pnlUsd))}</b> (<b>${escapeHtml(signedSol(shStats.pnlSol))}</b>)`,
       `• Avg Impact: in <code>${avgImpact(snapshot.shadowTrades, 'entryImpactBps')}</code> / out <code>${avgImpact(snapshot.shadowTrades, 'exitImpactBps')}</code>`,
       `• Verdict: ${verdict}`
     ];
@@ -368,7 +400,7 @@ export function renderDashboardView(
       lines.push(
         '',
         '<b>Live Micro-Pilot</b>',
-        `• Trades: <b>${lvStats.count}</b> | Win: <b>${lvStats.winPct.toFixed(1)}%</b> | PF: <b>${lvStats.profitFactorLabel}</b> | PnL <b>${escapeHtml(signedUsd(lvStats.pnlUsd))}</b>`
+        `• Trades: <b>${lvStats.count}</b> | Win: <b>${lvStats.winPct.toFixed(1)}%</b> | PF: <b>${lvStats.profitFactorLabel}</b> | PnL <b>${escapeHtml(signedUsd(lvStats.pnlUsd))}</b> (${escapeHtml(signedSol(lvStats.pnlSol))})`
       );
     }
     lines.push('', stamp);
@@ -395,7 +427,7 @@ export function renderDashboardView(
           : '';
         lines.push(
           `${icon} <b>[${tag}]</b> <a href="${escapeHtml(gmgn)}"><code>${escapeHtml(shortMint(t.mint))}</code></a> ${escapeHtml(t.exitReason)}`,
-          `   <b>${escapeHtml(signedUsd(t.pnlUsd))}</b> (${escapeHtml(signedPct(t.returnPct))}) | ${escapeHtml(formatDuration(t.holdMs))}${txPart}`
+          `   <b>${escapeHtml(signedUsd(t.pnlUsd))}</b> (${escapeHtml(signedPct(t.returnPct))} | ${escapeHtml(signedSol(tradePnlSol(t)))}) | ${escapeHtml(formatDuration(t.holdMs))}${txPart}`
         );
       }
     }
@@ -444,9 +476,9 @@ export function renderDailyDigest(
   const lines = [
     `☀️ <b>Daily Digest — ${escapeHtml(wibDay)} (08:00 WIB)</b>`,
     snapshot.paused ? '🚦 Entry: <code>PAUSED</code>' : '🚦 Entry: <code>ACTIVE</code>',
-    `🧪 Shadow: <b>${snapshot.shadowState?.openPositions.length ?? 0} open</b> | ${shStats.count} trades | Win <b>${shStats.winPct.toFixed(1)}%</b> | PF <b>${shStats.profitFactorLabel}</b> | Total <b>${escapeHtml(signedUsd(snapshot.shadowState?.stats.cumulativePnlUsd ?? 0))}</b>`,
+    `🧪 Shadow: <b>${snapshot.shadowState?.openPositions.length ?? 0} open</b> | ${shStats.count} trades | Win <b>${shStats.winPct.toFixed(1)}%</b> | PF <b>${shStats.profitFactorLabel}</b> | Total <b>${escapeHtml(signedUsd(snapshot.shadowState?.stats.cumulativePnlUsd ?? 0))}</b> (${escapeHtml(signedSol(shStats.pnlSol))})`,
     snapshot.liveState
-      ? `🟢 Live: <b>${snapshot.liveState.openPositions.length} open</b> | ${lvStats.count} trades | Win <b>${lvStats.winPct.toFixed(1)}%</b> | Total <b>${escapeHtml(signedUsd(snapshot.liveState.stats.cumulativePnlUsd))}</b>`
+      ? `🟢 Live: <b>${snapshot.liveState.openPositions.length} open</b> | ${lvStats.count} trades | Win <b>${lvStats.winPct.toFixed(1)}%</b> | Total <b>${escapeHtml(signedUsd(snapshot.liveState.stats.cumulativePnlUsd))}</b> (${escapeHtml(signedSol(lvStats.pnlSol))})`
       : '🟢 Live: <i>standby</i>',
     snapshot.walletSolBalance !== null
       ? `👛 Burner: <b>${snapshot.walletSolBalance.toFixed(4)} SOL</b>` +
@@ -574,7 +606,7 @@ export function evaluateShadowMilestone(
 
   const lines = [
     `🔔 <b>[CHECKPOINT] Shadow Mencapai ${count} Trade!</b> (target ${milestone})`,
-    `• Win: <b>${stats.winPct.toFixed(1)}%</b> (${stats.wins}W / ${stats.losses}L) | PF: <b>${stats.profitFactorLabel}</b> | Total: <b>${escapeHtml(signedUsd(stats.pnlUsd))}</b>`,
+    `• Win: <b>${stats.winPct.toFixed(1)}%</b> (${stats.wins}W / ${stats.losses}L) | PF: <b>${stats.profitFactorLabel}</b> | Total: <b>${escapeHtml(signedUsd(stats.pnlUsd))}</b> (${escapeHtml(signedSol(stats.pnlSol))})`,
     `• Trade dengan telemetry baru: <b>${telemetryCount}/${count}</b>`,
     `• <code>liq &lt; $25k</code>: ${escapeHtml(fmtBucket(lowLiq))}`,
     `• <code>liq &gt;= $28k</code>: ${escapeHtml(fmtBucket(highLiq))}`,

@@ -982,6 +982,7 @@ export class LiveTraderEngine {
       unresolved
     };
 
+    const pnlSol = inLamports > 0 ? (outLamports - inLamports) / 1_000_000_000 : -pos.entrySol;
     await this.deps.persistence.appendTrade(trade);
     await this.deps.persistence.onEvent?.({
       mode: 'live-exit',
@@ -991,6 +992,7 @@ export class LiveTraderEngine {
       tx: exitTxSignature,
       returnPct: +trade.returnPct.toFixed(2),
       pnlUsd: +trade.pnlUsd.toFixed(2),
+      pnlSol: +pnlSol.toFixed(6),
       unresolved
     });
     const exitData = {
@@ -1000,6 +1002,7 @@ export class LiveTraderEngine {
       holdMs: trade.holdMs,
       returnPct: trade.returnPct,
       pnlUsd: trade.pnlUsd,
+      pnlSol,
       dailyPnlUsd: this.stats.dailyPnlUsd,
       cumulativePnlUsd: this.stats.cumulativePnlUsd,
       openCount: remainingOpenCount,

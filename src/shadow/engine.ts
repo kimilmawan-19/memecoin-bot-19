@@ -769,6 +769,7 @@ export class ShadowTraderEngine {
       ...(pos.entryTelemetry ? { entryTelemetry: pos.entryTelemetry } : {})
     };
 
+    const pnlSol = inLamports > 0 ? (outLamports - inLamports) / 1_000_000_000 : -pos.entrySol;
     await this.deps.persistence.appendTrade(trade);
     await this.deps.persistence.onEvent?.({
       mode: 'shadow-exit',
@@ -778,6 +779,7 @@ export class ShadowTraderEngine {
       holdMs: trade.holdMs,
       returnPct: +trade.returnPct.toFixed(2),
       pnlUsd: +trade.pnlUsd.toFixed(2),
+      pnlSol: +pnlSol.toFixed(6),
       dailyPnlUsd: +this.stats.dailyPnlUsd.toFixed(2),
       cumulativePnlUsd: +this.stats.cumulativePnlUsd.toFixed(2)
     });
@@ -789,6 +791,7 @@ export class ShadowTraderEngine {
       holdMs: trade.holdMs,
       returnPct: trade.returnPct,
       pnlUsd: trade.pnlUsd,
+      pnlSol,
       dailyPnlUsd: this.stats.dailyPnlUsd,
       cumulativePnlUsd: this.stats.cumulativePnlUsd,
       openCount: remainingOpenGuess,

@@ -253,6 +253,7 @@ export type ExitNotificationData = Readonly<{
   holdMs: number;
   returnPct: number;
   pnlUsd: number;
+  pnlSol?: number;
   dailyPnlUsd: number;
   cumulativePnlUsd: number;
   openCount: number;
@@ -273,6 +274,11 @@ export function formatDuration(ms: number): string {
 function signedUsd(value: number): string {
   const sign = value >= 0 ? '+' : '-';
   return `${sign}$${Math.abs(value).toFixed(2)}`;
+}
+
+function signedSol(value: number): string {
+  const sign = value >= 0 ? '+' : '-';
+  return `${sign}${Math.abs(value).toFixed(4)} SOL`;
 }
 
 function signedPct(value: number): string {
@@ -317,10 +323,13 @@ export function formatExitMessage(data: ExitNotificationData): string {
     const solscanTx = `https://solscan.io/tx/${encodeURIComponent(data.txSignature)}`;
     links.push(`<a href="${escapeHtml(solscanTx)}">Tx</a>`);
   }
+  const solPart = typeof data.pnlSol === 'number' && Number.isFinite(data.pnlSol)
+    ? ` | <b>${escapeHtml(signedSol(data.pnlSol))}</b>`
+    : '';
   return [
     `${icon} <b>[${escapeHtml(data.mode)}] SELL (${escapeHtml(data.reason)})</b>`,
     `Mint: <code>${escapeHtml(data.mint)}</code>`,
-    `PnL: <b>${escapeHtml(signedUsd(data.pnlUsd))} (${escapeHtml(signedPct(data.returnPct))})</b> | Hold: ${escapeHtml(formatDuration(data.holdMs))}`,
+    `PnL: <b>${escapeHtml(signedUsd(data.pnlUsd))} (${escapeHtml(signedPct(data.returnPct))})</b>${solPart} | Hold: ${escapeHtml(formatDuration(data.holdMs))}`,
     `Today: ${escapeHtml(signedUsd(data.dailyPnlUsd))} | Total: <b>${escapeHtml(signedUsd(data.cumulativePnlUsd))}</b>`,
     `Slots: <b>${data.openCount}/${data.maxConcurrent}</b> · ${links.join(' · ')}`
   ].join('\n');
