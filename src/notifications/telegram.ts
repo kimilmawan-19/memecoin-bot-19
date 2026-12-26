@@ -314,9 +314,12 @@ export function formatEntryMessage(data: EntryNotificationData): string {
 }
 
 export function formatExitMessage(data: ExitNotificationData): string {
+  const isRug = data.reason === 'RUG_NO_ROUTE' || (data.reason === 'STOP' && data.returnPct <= -60);
   const icon = data.reason === 'TARGET' ? '🎯'
-    : data.reason === 'STOP' || data.reason === 'RUG_NO_ROUTE' ? '🛑'
-      : '⏱️';
+    : isRug ? '🚨'
+      : data.reason === 'STOP' ? '🛑'
+        : '⏱️';
+  const reasonLabel = data.reason === 'STOP' && data.returnPct <= -60 ? 'STOP / RUG' : data.reason;
   const gmgnToken = `https://gmgn.ai/sol/token/${encodeURIComponent(data.mint)}`;
   const links = [`<a href="${escapeHtml(gmgnToken)}">GMGN Chart</a>`];
   if (data.txSignature) {
@@ -327,7 +330,7 @@ export function formatExitMessage(data: ExitNotificationData): string {
     ? ` | <b>${escapeHtml(signedSol(data.pnlSol))}</b>`
     : '';
   return [
-    `${icon} <b>[${escapeHtml(data.mode)}] SELL (${escapeHtml(data.reason)})</b>`,
+    `${icon} <b>[${escapeHtml(data.mode)}] SELL (${escapeHtml(reasonLabel)})</b>`,
     `Mint: <code>${escapeHtml(data.mint)}</code>`,
     `PnL: <b>${escapeHtml(signedUsd(data.pnlUsd))} (${escapeHtml(signedPct(data.returnPct))})</b>${solPart} | Hold: ${escapeHtml(formatDuration(data.holdMs))}`,
     `Today: ${escapeHtml(signedUsd(data.dailyPnlUsd))} | Total: <b>${escapeHtml(signedUsd(data.cumulativePnlUsd))}</b>`,

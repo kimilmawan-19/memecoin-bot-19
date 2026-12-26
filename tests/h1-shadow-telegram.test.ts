@@ -310,7 +310,7 @@ test('ShadowTraderEngine enforces +60s gate, retries unindexed pool, exits at TA
     cumulativePnlUsd: -1.35,
     openCount: 0,
     maxConcurrent: 3
-  }), /SELL \(STOP\)/);
+  }), /SELL \(STOP \/ RUG\)/);
 });
 
 test('PoolInfo adapter reads reserveInUsd and ignores delisted pools', async () => {

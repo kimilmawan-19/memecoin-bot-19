@@ -352,14 +352,23 @@ export class ShadowTraderEngine {
 
   private async notifySafe(html: string, options?: SendMessageOptions): Promise<void> {
     if (!this.deps.notifier.enabled) return;
-    try {
-      await this.deps.notifier.sendHtml(html, options);
-    } catch {
-      await this.deps.persistence.onEvent?.({
-        mode: 'shadow-warn',
-        reason: 'telegram_send_failed'
-      });
+    let lastError: unknown = null;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        await this.deps.notifier.sendHtml(html, options);
+        return;
+      } catch (error) {
+        lastError = error;
+        if (attempt < 2) {
+          await new Promise((resolve) => setTimeout(resolve, attempt === 0 ? 1_000 : 3_000));
+        }
+      }
     }
+    await this.deps.persistence.onEvent?.({
+      mode: 'shadow-warn',
+      reason: 'telegram_send_failed',
+      detail: lastError instanceof Error ? lastError.message : 'send_failed'
+    });
   }
 
   private async persist(): Promise<void> {
