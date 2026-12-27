@@ -574,7 +574,7 @@ export function evaluateWatchdogAlerts(
   };
 }
 
-export const SHADOW_MILESTONES: readonly number[] = Object.freeze([25, 35, 50]);
+export const SHADOW_MILESTONES: readonly number[] = Object.freeze([25, 35, 50, 70, 100]);
 
 export function evaluateShadowMilestone(
   snapshot: DashboardSnapshot,
@@ -593,10 +593,13 @@ export function evaluateShadowMilestone(
   const milestone = Math.max(...reached);
 
   const stats = computeTradeStats(trades);
-  const telemetryCount = trades.filter((t) => t.entryTelemetry !== undefined).length;
+  const telTrades = trades.filter((t) => t.entryTelemetry !== undefined);
+  const telemetryCount = telTrades.length;
 
   const lowLiq = trades.filter((t) => t.entryLiquidityUsd < 25_000);
-  const highLiq = trades.filter((t) => t.entryLiquidityUsd >= 28_000);
+  const highLiq = trades.filter((t) => t.entryLiquidityUsd >= 25_000);
+  const lowSells = telTrades.filter((t) => (t.entryTelemetry?.sellsM5 ?? 0) < 5);
+  const highSells = telTrades.filter((t) => (t.entryTelemetry?.sellsM5 ?? 0) >= 5);
   const fmtBucket = (rows: readonly ClosedShadowTrade[]): string => {
     if (rows.length === 0) return 'n=0';
     const wins = rows.filter((r) => r.pnlUsd > 0).length;
@@ -609,9 +612,11 @@ export function evaluateShadowMilestone(
     `• Win: <b>${stats.winPct.toFixed(1)}%</b> (${stats.wins}W / ${stats.losses}L) | PF: <b>${stats.profitFactorLabel}</b> | Total: <b>${escapeHtml(signedUsd(stats.pnlUsd))}</b> (${escapeHtml(signedSol(stats.pnlSol))})`,
     `• Trade dengan telemetry baru: <b>${telemetryCount}/${count}</b>`,
     `• <code>liq &lt; $25k</code>: ${escapeHtml(fmtBucket(lowLiq))}`,
-    `• <code>liq &gt;= $28k</code>: ${escapeHtml(fmtBucket(highLiq))}`,
+    `• <code>liq &gt;= $25k</code>: ${escapeHtml(fmtBucket(highLiq))}`,
+    `• <code>sells5m &lt; 5</code>: ${escapeHtml(fmtBucket(lowSells))}`,
+    `• <code>sells5m &gt;= 5</code>: ${escapeHtml(fmtBucket(highSells))}`,
     '',
-    'Waktunya cek kembali &amp; evaluasi filter <code>liq</code> / <code>impact</code> / <code>roundTripSpread</code> sebelum live micro-pilot.',
+    'Waktunya cek kembali &amp; evaluasi filter <code>liq</code> / <code>sells5m</code> sebelum live micro-pilot.',
     `<i>${escapeHtml(formatWibClock(nowMs))}</i>`
   ];
   return {

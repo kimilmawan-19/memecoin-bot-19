@@ -420,7 +420,8 @@ test('Telegram eval view, pause/resume controls, daily digest, and watchdog aler
   assert.ok(milestoneHit);
   assert.equal(milestoneHit.milestone, 2);
   assert.match(milestoneHit.html, /Shadow Mencapai 2 Trade/);
-  assert.match(milestoneHit.html, /liq &gt;= \$28k/);
+  assert.match(milestoneHit.html, /liq &gt;= \$25k/);
+  assert.match(milestoneHit.html, /sells5m &gt;= 5/);
   assert.equal(evaluateShadowMilestone(snap, [2], nowMs, [2, 25]), null);
 });
 

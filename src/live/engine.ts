@@ -17,6 +17,7 @@ import {
 
 export type LiveConfig = Readonly<{
   minLiquidityUsd: number;
+  minSellsM5: number;
   entryDelayMs: number;
   maxEntryAgeMs: number;
   liquidityRetryDelayMs: number;
@@ -43,6 +44,7 @@ export type LiveConfig = Readonly<{
 
 export const DEFAULT_LIVE_CONFIG: LiveConfig = Object.freeze({
   minLiquidityUsd: 20_000,
+  minSellsM5: 0,
   entryDelayMs: 60_000,
   maxEntryAgeMs: 10 * 60_000,
   liquidityRetryDelayMs: 60_000,
@@ -574,10 +576,17 @@ export class LiveTraderEngine {
         continue;
       }
 
-      // 2. Pool liquidity >= $20,000 check.
+      // 2. Pool liquidity & organic m5 sell-activity check.
       let liquidityUsd: number | null = null;
+      let sellsM5: number | null = null;
       try {
-        liquidityUsd = await this.deps.liquidity.fetchPoolLiquidityUsd(candidate.pool);
+        if (this.deps.liquidity.fetchPoolEntrySnapshot) {
+          const snap = await this.deps.liquidity.fetchPoolEntrySnapshot(candidate.pool);
+          liquidityUsd = snap.liquidityUsd;
+          sellsM5 = snap.telemetry.sellsM5 ?? null;
+        } else {
+          liquidityUsd = await this.deps.liquidity.fetchPoolLiquidityUsd(candidate.pool);
+        }
       } catch {
         if (candidate.liquidityRetries < this.deps.config.maxLiquidityRetries) {
           this.pending.push({
@@ -605,6 +614,24 @@ export class LiveTraderEngine {
       if (liquidityUsd < this.deps.config.minLiquidityUsd) {
         this.recordSkip('LIQUIDITY_BELOW_MINIMUM');
         continue;
+      }
+      if (this.deps.config.minSellsM5 > 0) {
+        if (sellsM5 === null) {
+          if (candidate.liquidityRetries < this.deps.config.maxLiquidityRetries) {
+            this.pending.push({
+              ...candidate,
+              liquidityRetries: candidate.liquidityRetries + 1,
+              evaluateAtMs: this.now() + this.deps.config.liquidityRetryDelayMs
+            });
+            continue;
+          }
+          this.recordSkip('SELLS_M5_UNAVAILABLE');
+          continue;
+        }
+        if (sellsM5 < this.deps.config.minSellsM5) {
+          this.recordSkip('SELLS_M5_BELOW_MINIMUM');
+          continue;
+        }
       }
 
       // 3. Resolve SOL price and check wallet SOL reserve BEFORE requesting order.

@@ -600,3 +600,54 @@ test('LiveTraderEngine retries SELL once excluding failing route on positive pro
   assert.equal(events.some((e) => e.mode === 'live-sell-retry'), true);
 });
 
+test('LiveTraderEngine enforces minSellsM5 gate before requesting BUY order', async () => {
+  const burner = generateBurnerKeypair();
+  let clockMs = Date.parse('2026-12-27T02:00:00.000Z');
+  let orderCalls = 0;
+  const engine = new LiveTraderEngine({
+    config: { ...DEFAULT_LIVE_CONFIG, minLiquidityUsd: 25_000, minSellsM5: 5 },
+    signer: burner.signer,
+    now: () => clockMs,
+    sleep: async () => {},
+    authorities: {
+      async fetchMintAuthorities(mints) {
+        return new Map(mints.map((m) => [m, { mintAuthorityRevoked: true, freezeAuthorityRevoked: true }]));
+      }
+    },
+    liquidity: {
+      async fetchPoolLiquidityUsd() { return 1_135_000; },
+      async fetchPoolEntrySnapshot() {
+        return { liquidityUsd: 1_135_000, telemetry: { buysM5: 10, sellsM5: 1 } };
+      }
+    },
+    quoteClient: {
+      async solPriceUsd() { return 60; },
+      async quoteOrder() { return { status: 'no_route' }; }
+    },
+    executor: {
+      async requestOrder() { orderCalls++; return { status: 'no_route' }; },
+      async executeOrder() { throw new Error('must not execute'); }
+    },
+    rpc: {
+      async getBalanceLamports() { return 200_000_000n; },
+      async getTokenBalanceRaw() { return 0n; },
+      async getLatestBlockhash() { return { blockhash: encodeBase58(new Uint8Array(32).fill(1)), lastValidBlockHeight: 100 }; },
+      async simulateTransaction() { return { ok: true, err: null, unitsConsumed: 5000 }; },
+      async sendTransaction() { return SAMPLE_SIG; },
+      async getSignatureStatus() { return { found: true, confirmationStatus: 'confirmed', err: null }; }
+    },
+    notifier: { enabled: false, async sendHtml() {} },
+    persistence: { async saveState() {}, async appendTrade() {} }
+  }, initialLiveState(clockMs));
+
+  await engine.ingestJournalChunk([JSON.stringify({
+    v: 1, kind: 'PUMPSWAP_MIGRATED', sourceId: 'pumpfun', mint: SAMPLE_MINT, pool: SAMPLE_POOL, slot: 1,
+    occurredAt: new Date(clockMs).toISOString(), evidenceId: `solana:${SAMPLE_SIG}:outer-1`,
+    loggedAt: new Date(clockMs).toISOString()
+  })], 100);
+  clockMs += 60_000;
+  assert.equal(await engine.processPendingEntries(), 0);
+  assert.equal(orderCalls, 0);
+  assert.equal(engine.snapshot().stats.skipReasons.SELLS_M5_BELOW_MINIMUM, 1);
+});
+

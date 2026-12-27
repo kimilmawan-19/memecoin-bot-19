@@ -39,6 +39,7 @@ export interface LiquidityLookupPort {
 
 export type ShadowConfig = Readonly<{
   minLiquidityUsd: number;
+  minSellsM5: number;
   entryDelayMs: number;
   maxEntryAgeMs: number;
   liquidityRetryDelayMs: number;
@@ -58,6 +59,7 @@ export type ShadowConfig = Readonly<{
 
 export const DEFAULT_SHADOW_CONFIG: ShadowConfig = Object.freeze({
   minLiquidityUsd: 20_000,
+  minSellsM5: 0,
   entryDelayMs: 60_000,
   maxEntryAgeMs: 10 * 60_000,
   liquidityRetryDelayMs: 60_000,
@@ -528,6 +530,25 @@ export class ShadowTraderEngine {
       if (liquidityUsd < this.deps.config.minLiquidityUsd) {
         this.recordSkip('LIQUIDITY_BELOW_MINIMUM');
         continue;
+      }
+      if (this.deps.config.minSellsM5 > 0) {
+        const sellsM5 = poolTelemetry.sellsM5 ?? null;
+        if (sellsM5 === null) {
+          if (candidate.liquidityRetries < this.deps.config.maxLiquidityRetries) {
+            this.pending.push({
+              ...candidate,
+              liquidityRetries: candidate.liquidityRetries + 1,
+              evaluateAtMs: this.now() + this.deps.config.liquidityRetryDelayMs
+            });
+            continue;
+          }
+          this.recordSkip('SELLS_M5_UNAVAILABLE');
+          continue;
+        }
+        if (sellsM5 < this.deps.config.minSellsM5) {
+          this.recordSkip('SELLS_M5_BELOW_MINIMUM');
+          continue;
+        }
       }
 
       // 3. Resolve live SOL/USD and obtain real-time Jupiter BUY quote.

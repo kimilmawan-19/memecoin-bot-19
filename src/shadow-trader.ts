@@ -30,6 +30,7 @@ type CliArgs = Readonly<{
   statusIntervalSeconds: number;
   positionUsd: number;
   minLiquidityUsd: number;
+  minSellsM5: number;
   maxConcurrent: number;
   maxDailyLossUsd: number;
   maxCumulativeLossUsd: number;
@@ -51,6 +52,13 @@ function parsePositiveInt(raw: string | undefined, flag: string): number {
   return value;
 }
 
+function parseNonNegInt(raw: string | undefined, flag: string): number {
+  if (!raw || !/^(?:0|[1-9][0-9]*)$/.test(raw)) throw new Error(`Invalid ${flag} value`);
+  const value = Number(raw);
+  if (!Number.isSafeInteger(value) || value < 0 || value > 1_000) throw new Error(`Invalid ${flag} value`);
+  return value;
+}
+
 function parseArgs(argv: readonly string[]): CliArgs {
   let journalPath = defaultJournalPath;
   let statePath = defaultStatePath;
@@ -60,6 +68,7 @@ function parseArgs(argv: readonly string[]): CliArgs {
   let statusIntervalSeconds = 900;
   let positionUsd = DEFAULT_SHADOW_CONFIG.positionUsd;
   let minLiquidityUsd = DEFAULT_SHADOW_CONFIG.minLiquidityUsd;
+  let minSellsM5 = DEFAULT_SHADOW_CONFIG.minSellsM5;
   let maxConcurrent = DEFAULT_SHADOW_CONFIG.maxConcurrent;
   let maxDailyLossUsd = DEFAULT_SHADOW_CONFIG.maxDailyLossUsd;
   let maxCumulativeLossUsd = DEFAULT_SHADOW_CONFIG.maxCumulativeLossUsd;
@@ -76,6 +85,7 @@ function parseArgs(argv: readonly string[]): CliArgs {
     else if (arg === '--status-interval-seconds') statusIntervalSeconds = parsePositiveInt(argv[++i], arg);
     else if (arg === '--position-usd') positionUsd = parsePositiveNumber(argv[++i], arg);
     else if (arg === '--min-liquidity-usd') minLiquidityUsd = parsePositiveNumber(argv[++i], arg);
+    else if (arg === '--min-sells-m5') minSellsM5 = parseNonNegInt(argv[++i], arg);
     else if (arg === '--max-concurrent') maxConcurrent = parsePositiveInt(argv[++i], arg);
     else if (arg === '--max-daily-loss-usd') maxDailyLossUsd = parsePositiveNumber(argv[++i], arg);
     else if (arg === '--max-cumulative-loss-usd') maxCumulativeLossUsd = parsePositiveNumber(argv[++i], arg);
@@ -92,7 +102,7 @@ function parseArgs(argv: readonly string[]): CliArgs {
   }
   return {
     journalPath, statePath, tradesPath, rpcUrl, pollSeconds, statusIntervalSeconds,
-    positionUsd, minLiquidityUsd, maxConcurrent, maxDailyLossUsd, maxCumulativeLossUsd,
+    positionUsd, minLiquidityUsd, minSellsM5, maxConcurrent, maxDailyLossUsd, maxCumulativeLossUsd,
     slippageBps, walletPublicKey
   };
 }
@@ -231,6 +241,7 @@ async function main(): Promise<void> {
     ...DEFAULT_SHADOW_CONFIG,
     positionUsd: args.positionUsd,
     minLiquidityUsd: args.minLiquidityUsd,
+    minSellsM5: args.minSellsM5,
     maxConcurrent: args.maxConcurrent,
     maxDailyLossUsd: args.maxDailyLossUsd,
     maxCumulativeLossUsd: args.maxCumulativeLossUsd,
@@ -264,6 +275,7 @@ async function main(): Promise<void> {
     jupiterKeyConfigured: Boolean(process.env.JUPITER_API_KEY?.trim()),
     positionUsd: config.positionUsd,
     minLiquidityUsd: config.minLiquidityUsd,
+    minSellsM5: config.minSellsM5,
     maxConcurrent: config.maxConcurrent,
     pollSeconds: args.pollSeconds,
     openPositions: snap.openPositions.length,
@@ -273,9 +285,10 @@ async function main(): Promise<void> {
   });
 
   if (notifier.enabled) {
+    const sellsRule = config.minSellsM5 > 0 ? ` | sells5m &gt;= ${config.minSellsM5}` : '';
     await notifier.sendHtml([
       '🤖 <b>[SHADOW] Real-Time Trader Started</b>',
-      `Rule: <code>liq &gt;= $${Math.round(config.minLiquidityUsd).toLocaleString('en-US')} | +60s | -35%/+50%/3h</code>`,
+      `Rule: <code>liq &gt;= $${Math.round(config.minLiquidityUsd).toLocaleString('en-US')}${sellsRule} | +60s | -35%/+50%/3h</code>`,
       `Size: <b>$${config.positionUsd.toFixed(2)}</b> | Max slots: <b>${config.maxConcurrent}</b> | Poll: <b>${args.pollSeconds}s</b>`,
       `Open: <b>${snap.openPositions.length}</b> | Cum PnL: <b>$${snap.stats.cumulativePnlUsd.toFixed(2)}</b>` +
         (config.walletPublicKey ? `\nWallet: <code>${escapeHtml(config.walletPublicKey)}</code>` : '')

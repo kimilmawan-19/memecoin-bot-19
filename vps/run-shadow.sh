@@ -28,6 +28,7 @@ exec "$NODE" --dns-result-order=ipv4first --no-network-family-autoselection \
   src/shadow-trader.ts \
   --position-usd "${SHADOW_POSITION_USD:-3}" \
   --min-liquidity-usd "${SHADOW_MIN_LIQUIDITY_USD:-20000}" \
+  --min-sells-m5 "${SHADOW_MIN_SELLS_M5:-0}" \
   --max-concurrent "${SHADOW_MAX_CONCURRENT:-3}" \
   --poll-seconds "${SHADOW_POLL_SECONDS:-4}" \
   >> data/shadow.log 2>&1

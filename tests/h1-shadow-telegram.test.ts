@@ -444,3 +444,70 @@ test('Shadow entry captures observe-only Gecko m5 telemetry and round-trip sprea
   assert.equal(closedTrades[0].entryTelemetry?.fdvUsd, 250000);
   assert.equal(closedTrades[0].entryTelemetry?.roundTripSpreadBps, 200);
 });
+
+test('ShadowTraderEngine enforces minSellsM5 fail-closed when configured', async () => {
+  let clockMs = Date.parse('2026-12-27T02:00:00.000Z');
+  let nextSells: number | null = 0;
+  const engine = new ShadowTraderEngine({
+    config: { ...DEFAULT_SHADOW_CONFIG, minLiquidityUsd: 25_000, minSellsM5: 5, maxLiquidityRetries: 1 },
+    now: () => clockMs,
+    authorities: {
+      async fetchMintAuthorities(mints) {
+        return new Map(mints.map((m) => [m, { mintAuthorityRevoked: true, freezeAuthorityRevoked: true }]));
+      }
+    },
+    liquidity: {
+      async fetchPoolLiquidityUsd() { return 1_200_000; },
+      async fetchPoolEntrySnapshot() {
+        return {
+          liquidityUsd: 1_200_000,
+          telemetry: nextSells === null ? {} : { buysM5: 12, sellsM5: nextSells }
+        };
+      }
+    },
+    jupiter: {
+      async solPriceUsd() { return 60; },
+      async quoteOrder(params) {
+        return {
+          status: 'ok',
+          quote: {
+            inputMint: params.inputMint, outputMint: params.outputMint,
+            inAmountRaw: params.amountRaw, outAmountRaw: '1000000',
+            inUsdValue: 3, outUsdValue: 3, priceImpactBps: 20, feeBps: 50, router: 'metis'
+          }
+        };
+      }
+    },
+    notifier: { enabled: false, async sendHtml() {} },
+    persistence: { async saveState() {}, async appendTrade() {} }
+  }, initialShadowState(clockMs));
+
+  const emit = (mint: string, sigChar: string) => JSON.stringify({
+    v: 1, kind: 'PUMPSWAP_MIGRATED', sourceId: 'pumpfun', mint, pool: SAMPLE_POOL, slot: 1,
+    occurredAt: new Date(clockMs).toISOString(), evidenceId: `solana:${sigChar.repeat(88)}:outer-1`,
+    loggedAt: new Date(clockMs).toISOString()
+  });
+
+  // 1. Spoofed $1.2M pool with sellsM5=0 -> rejected immediately
+  nextSells = 0;
+  await engine.ingestJournalChunk([emit(SAMPLE_MINT, '1')], 100);
+  clockMs += 60_000;
+  assert.equal(await engine.processPendingEntries(), 0);
+  assert.equal(engine.snapshot().stats.skipReasons.SELLS_M5_BELOW_MINIMUM, 1);
+
+  // 2. Missing sellsM5 -> retries once, then fails closed with SELLS_M5_UNAVAILABLE
+  nextSells = null;
+  await engine.ingestJournalChunk([emit('9n4nbM75f5Ui33ZbPYXn59EwSgE8CGsHtAeTH5YFeJ9E', '2')], 200);
+  clockMs += 60_000;
+  assert.equal(await engine.processPendingEntries(), 0);
+  assert.equal(engine.snapshot().pending.length, 1);
+  clockMs += 60_000;
+  assert.equal(await engine.processPendingEntries(), 0);
+  assert.equal(engine.snapshot().stats.skipReasons.SELLS_M5_UNAVAILABLE, 1);
+
+  // 3. Organic pool with sellsM5=6 -> opens cleanly
+  nextSells = 6;
+  await engine.ingestJournalChunk([emit('EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v', '3')], 300);
+  clockMs += 60_000;
+  assert.equal(await engine.processPendingEntries(), 1);
+});

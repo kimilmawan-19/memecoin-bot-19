@@ -26,6 +26,7 @@ exec "$NODE" --dns-result-order=ipv4first --no-network-family-autoselection \
   --confirm-live \
   --position-usd "${LIVE_POSITION_USD:-3}" \
   --min-liquidity-usd "${LIVE_MIN_LIQUIDITY_USD:-20000}" \
+  --min-sells-m5 "${LIVE_MIN_SELLS_M5:-0}" \
   --max-concurrent "${LIVE_MAX_CONCURRENT:-3}" \
   --max-daily-loss-usd "${LIVE_MAX_DAILY_LOSS_USD:-10}" \
   --max-cumulative-loss-usd "${LIVE_MAX_CUMULATIVE_LOSS_USD:-15}" \
