@@ -511,3 +511,184 @@ test('ShadowTraderEngine enforces minSellsM5 fail-closed when configured', async
   clockMs += 60_000;
   assert.equal(await engine.processPendingEntries(), 1);
 });
+
+test('Shadow observe-only telemetry parses buyers/sellers/age/quote, holder concentration, and path checkpoints', async () => {
+  const { GeckoTerminalClient } = await import('../src/backtest/gecko.ts');
+  const { computeHolderConcentration } = await import('../src/shadow/engine.ts');
+  const createdIso = '2026-12-27T01:55:00.000Z';
+  const gecko = new GeckoTerminalClient({
+    requestsPerMinute: 30,
+    sleep: async () => {},
+    fetcher: async () => ({
+      status: 200,
+      json: async () => ({
+        data: {
+          attributes: {
+            reserve_in_usd: '35000',
+            pool_created_at: createdIso,
+            transactions: { m5: { buys: 40, sells: 18, buyers: 25, sellers: 14 } }
+          },
+          relationships: {
+            quote_token: { data: { id: `solana_${WSOL_MINT}` } }
+          }
+        }
+      })
+    })
+  });
+  const info = await gecko.fetchPoolInfo(SAMPLE_POOL);
+  assert.equal(info.buyersM5, 25);
+  assert.equal(info.sellersM5, 14);
+  assert.equal(info.poolCreatedAtMs, Date.parse(createdIso));
+  assert.equal(info.quoteTokenMint, WSOL_MINT);
+
+  // BigInt holder concentration: unsorted input sorted descending before slicing top 1 and next 10
+  const concentration = computeHolderConcentration(
+    { value: { amount: '1000000000000000' } },
+    {
+      value: [
+        { amount: '400000000000000' },
+        ...Array.from({ length: 10 }, () => ({ amount: '30000000000000' })),
+        { amount: '50000000000000' } // intentionally unsorted -> sorted into top 2!
+      ]
+    }
+  );
+  // Sorted: 400T (40%), 50T (5%), 10x 30T (9 of them in top10ExclMax => 270T) => 32%
+  assert.deepEqual(concentration, { top1HolderPct: 40, top10ExclMaxPct: 32 });
+  assert.equal(computeHolderConcentration({ value: { amount: '0' } }, { value: [{ amount: '10' }] }), null);
+  assert.equal(computeHolderConcentration({ value: { amount: '100' } }, { value: [] }), null);
+
+  let clockMs = Date.parse('2026-12-27T02:00:00.000Z');
+  const closedTrades: ClosedShadowTrade[] = [];
+  let holderThrows = false;
+  let quoteIdx = 0;
+  let quoteOutLamports = '100000000';
+  let noRouteMode = false;
+  let quoteMintForSnap: string = USDC_MINT;
+  const sellTimeline = [
+    120_000_000, // +2m: +20% (peak)
+    110_000_000, // +5m: +10% (returnAt5mPct)
+    85_000_000,  // +10m: -15% (trough)
+    105_000_000, // +15m: +5% (returnAt15mPct)
+    102_000_000  // +180m: +2% (MAX_HOLD)
+  ];
+
+  const engine = new ShadowTraderEngine({
+    config: { ...DEFAULT_SHADOW_CONFIG, minLiquidityUsd: 25_000 },
+    now: () => clockMs,
+    authorities: {
+      async fetchMintAuthorities(mints) {
+        return new Map(mints.map((m) => [m, { mintAuthorityRevoked: true, freezeAuthorityRevoked: true }]));
+      }
+    },
+    liquidity: {
+      async fetchPoolLiquidityUsd() { return 35_000; },
+      async fetchPoolEntrySnapshot() {
+        return {
+          liquidityUsd: 35_000,
+          poolCreatedAtMs: Date.parse(createdIso),
+          quoteTokenMint: quoteMintForSnap,
+          telemetry: {
+            buysM5: info.buysM5,
+            sellsM5: info.sellsM5,
+            buyersM5: info.buyersM5,
+            sellersM5: info.sellersM5
+          }
+        };
+      }
+    },
+    holders: {
+      async fetchHolderConcentration() {
+        if (holderThrows) throw new Error('RPC timeout');
+        return concentration;
+      }
+    },
+    jupiter: {
+      async solPriceUsd() { return 60; },
+      async quoteOrder(params) {
+        if (params.inputMint === WSOL_MINT) {
+          return {
+            status: 'ok',
+            quote: {
+              inputMint: WSOL_MINT, outputMint: params.outputMint,
+              inAmountRaw: '100000000', outAmountRaw: '900000',
+              inUsdValue: 6, outUsdValue: 5.95, priceImpactBps: 30, feeBps: 50, router: 'metis'
+            }
+          };
+        }
+        if (noRouteMode) return { status: 'no_route', reason: 'no_route' };
+        return {
+          status: 'ok',
+          quote: {
+            inputMint: params.inputMint, outputMint: WSOL_MINT,
+            inAmountRaw: params.amountRaw, outAmountRaw: quoteOutLamports,
+            inUsdValue: 6, outUsdValue: 6, priceImpactBps: 25, feeBps: 50, router: 'metis'
+          }
+        };
+      }
+    },
+    notifier: { enabled: false, async sendHtml() {} },
+    persistence: {
+      async saveState() {},
+      async appendTrade(trade) { closedTrades.push(trade); }
+    }
+  }, initialShadowState(clockMs));
+
+  const emit = (mint: string, sigChar: string) => JSON.stringify({
+    v: 1, kind: 'PUMPSWAP_MIGRATED', sourceId: 'pumpfun', mint, pool: SAMPLE_POOL, slot: 1,
+    occurredAt: new Date(clockMs).toISOString(), evidenceId: `solana:${sigChar.repeat(88)}:outer-1`,
+    loggedAt: new Date(clockMs).toISOString()
+  });
+
+  // Trade 1: full path checkpoints + USDC quoteSide + holder concentration
+  await engine.ingestJournalChunk([emit(SAMPLE_MINT, '7')], 100);
+  clockMs += 60_000; // 02:01:00 -> poolAgeSec = 360s
+  assert.equal(await engine.processPendingEntries(), 1);
+  const open1 = engine.snapshot().openPositions[0];
+  assert.equal(open1.entryTelemetry?.buyersM5, 25);
+  assert.equal(open1.entryTelemetry?.sellersM5, 14);
+  assert.equal(open1.entryTelemetry?.poolAgeSec, 360);
+  assert.equal(open1.entryTelemetry?.quoteSide, 'USDC');
+  assert.equal(open1.entryTelemetry?.top1HolderPct, 40);
+  assert.equal(open1.entryTelemetry?.top10ExclMaxPct, 32);
+
+  const offsetsMs = [2 * 60_000, 5 * 60_000, 10 * 60_000, 15 * 60_000, 180 * 60_000];
+  const entryMs = open1.openedAtMs;
+  for (quoteIdx = 0; quoteIdx < sellTimeline.length; quoteIdx++) {
+    clockMs = entryMs + offsetsMs[quoteIdx];
+    quoteOutLamports = String(sellTimeline[quoteIdx]);
+    await engine.pollOpenPositions();
+  }
+  assert.equal(closedTrades.length, 1);
+  assert.equal(closedTrades[0].exitReason, 'MAX_HOLD');
+  assert.deepEqual(closedTrades[0].pathTelemetry, {
+    timeToPeakMs: 2 * 60_000,
+    timeToTroughMs: 10 * 60_000,
+    returnAt5mPct: 10,
+    returnAt15mPct: 5
+  });
+
+  // Trade 2: holders RPC error is fail-open; RUG_NO_ROUTE updates timeToTroughMs to holdMs
+  holderThrows = true;
+  quoteMintForSnap = SAMPLE_MINT_2;
+  await engine.ingestJournalChunk([emit(SAMPLE_MINT_2, '8')], 200);
+  clockMs += 60_000;
+  assert.equal(await engine.processPendingEntries(), 1);
+  const open2 = engine.snapshot().openPositions[0];
+  assert.equal(open2.entryTelemetry?.top1HolderPct, null);
+  assert.equal(open2.entryTelemetry?.top10ExclMaxPct, null);
+  assert.equal(open2.entryTelemetry?.quoteSide, 'OTHER');
+
+  noRouteMode = true;
+  for (let i = 0; i < 3; i++) {
+    clockMs += 4_000;
+    await engine.pollOpenPositions();
+  }
+  assert.equal(closedTrades.length, 2);
+  assert.equal(closedTrades[1].exitReason, 'RUG_NO_ROUTE');
+  assert.deepEqual(closedTrades[1].pathTelemetry, {
+    timeToPeakMs: 0,
+    timeToTroughMs: 12_000,
+    returnAt5mPct: null,
+    returnAt15mPct: null
+  });
+});

@@ -149,6 +149,17 @@ test('client answers are fail-closed, fixed-message, and never echo bodies', asy
   const proxy = scriptedClient([{ body: '{"jsonrpc":"2.0","id":1,"result":[]}' }]);
   await assert.rejects(proxy.client.call('requestAirdrop', ['x', 1]),
     /Invalid public RPC method/);
+
+  // Holder telemetry methods are allowed; getTokenLargestAccounts uses heavy pacing.
+  const holderRpc = scriptedClient([
+    { body: JSON.stringify({ jsonrpc: '2.0', id: 1, result: { value: { amount: '100' } } }) },
+    { body: JSON.stringify({ jsonrpc: '2.0', id: 2, result: { value: [{ amount: '40' }] } }) },
+    { body: JSON.stringify({ jsonrpc: '2.0', id: 3, result: { value: [{ amount: '40' }] } }) }
+  ]);
+  await holderRpc.client.call('getTokenSupply', ['mint']);
+  await holderRpc.client.call('getTokenLargestAccounts', ['mint']);
+  await holderRpc.client.call('getTokenLargestAccounts', ['mint']);
+  assert.deepEqual(holderRpc.sleeps, [2_000, 10_000]);
 });
 
 test('public reconcile walks the window, filters failures and out-of-range slots', async () => {

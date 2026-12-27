@@ -10,9 +10,9 @@ import {
   buildMenuKeyboard, createTelegramNotifierFromEnv, escapeHtml
 } from './notifications/telegram.ts';
 import {
-  appendShadowTrade, DEFAULT_SHADOW_CONFIG, initialShadowState, readShadowState,
-  ShadowTraderEngine, writeShadowState, type AuthorityLookupPort, type LiquidityLookupPort,
-  type ShadowConfig
+  appendShadowTrade, computeHolderConcentration, DEFAULT_SHADOW_CONFIG, initialShadowState,
+  readShadowState, ShadowTraderEngine, writeShadowState, type AuthorityLookupPort,
+  type HolderLookupPort, type LiquidityLookupPort, type ShadowConfig
 } from './shadow/engine.ts';
 
 const defaultJournalPath = fileURLToPath(new URL('../data/discovered-events.jsonl', import.meta.url));
@@ -141,15 +141,30 @@ function makeGeckoLiquiditySource(gecko: GeckoTerminalClient): LiquidityLookupPo
       if (info.delisted === true) return { liquidityUsd: null, telemetry: {} };
       return {
         liquidityUsd: info.reserveInUsd,
+        poolCreatedAtMs: info.poolCreatedAtMs ?? null,
+        quoteTokenMint: info.quoteTokenMint ?? null,
         telemetry: {
           fdvUsd: info.fdvUsd ?? null,
           marketCapUsd: info.marketCapUsd ?? null,
           volumeM5Usd: info.volumeM5Usd ?? null,
           buysM5: info.buysM5 ?? null,
           sellsM5: info.sellsM5 ?? null,
+          buyersM5: info.buyersM5 ?? null,
+          sellersM5: info.sellersM5 ?? null,
           priceChangeM5Pct: info.priceChangeM5Pct ?? null
         }
       };
+    }
+  };
+}
+
+function makeRpcHolderSource(rpc: PublicRpcClient): HolderLookupPort {
+  return {
+    async fetchHolderConcentration(mint) {
+      const supplyRaw = await rpc.call('getTokenSupply', [mint]);
+      if (!supplyRaw) return null;
+      const largestRaw = await rpc.call('getTokenLargestAccounts', [mint]);
+      return computeHolderConcentration(supplyRaw, largestRaw);
     }
   };
 }
@@ -253,6 +268,7 @@ async function main(): Promise<void> {
     config,
     authorities: makeRpcAuthoritySource(rpc),
     liquidity: makeGeckoLiquiditySource(gecko),
+    holders: makeRpcHolderSource(rpc),
     jupiter,
     notifier,
     isEntryPaused: () => existsSync(defaultPauseFlagPath),

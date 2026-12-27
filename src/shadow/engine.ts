@@ -3,7 +3,7 @@ import { appendFile, mkdir, open, readFile, rename, rm } from 'node:fs/promises'
 import { dirname } from 'node:path';
 import { validSolanaAddress } from '../core/address.ts';
 import type { JupiterQuotePort } from '../providers/jupiter/swap-v2.ts';
-import { WSOL_MINT } from '../providers/jupiter/swap-v2.ts';
+import { USDC_MINT, WSOL_MINT } from '../providers/jupiter/swap-v2.ts';
 import {
   buildEntryKeyboard, buildExitKeyboard, formatAlertMessage, formatEntryMessage,
   formatExitMessage, type NotificationPort, type SendMessageOptions
@@ -18,22 +18,95 @@ export interface AuthorityLookupPort {
   fetchMintAuthorities(mints: readonly string[]): Promise<ReadonlyMap<string, MintAuthorityState>>;
 }
 
+export type QuoteSide = 'WSOL' | 'USDC' | 'OTHER';
+
 export type EntryTelemetry = Readonly<{
   fdvUsd?: number | null;
   marketCapUsd?: number | null;
   volumeM5Usd?: number | null;
   buysM5?: number | null;
   sellsM5?: number | null;
+  buyersM5?: number | null;
+  sellersM5?: number | null;
   priceChangeM5Pct?: number | null;
+  poolAgeSec?: number | null;
+  quoteSide?: QuoteSide | null;
+  top1HolderPct?: number | null;
+  top10ExclMaxPct?: number | null;
   roundTripSpreadBps?: number | null;
   roundTripSellNoRoute?: boolean | null;
 }>;
+
+export type HolderConcentration = Readonly<{
+  top1HolderPct: number | null;
+  top10ExclMaxPct: number | null;
+}>;
+
+export interface HolderLookupPort {
+  fetchHolderConcentration(mint: string): Promise<HolderConcentration | null>;
+}
+
+export type PathTelemetry = Readonly<{
+  timeToPeakMs: number;
+  timeToTroughMs: number;
+  returnAt5mPct?: number | null;
+  returnAt15mPct?: number | null;
+}>;
+
+const RAW_UINT_RE = /^[0-9]+$/;
+
+export function computeHolderConcentration(
+  supplyRaw: unknown,
+  largestRaw: unknown
+): HolderConcentration | null {
+  if (!supplyRaw || typeof supplyRaw !== 'object' || !('value' in supplyRaw)) return null;
+  const supplyValue = (supplyRaw as { value?: unknown }).value;
+  if (!supplyValue || typeof supplyValue !== 'object' || !('amount' in supplyValue)) return null;
+  const supplyStr = (supplyValue as { amount?: unknown }).amount;
+  if (typeof supplyStr !== 'string' || !RAW_UINT_RE.test(supplyStr)) return null;
+  const supply = BigInt(supplyStr);
+  if (supply <= 0n) return null;
+
+  if (!largestRaw || typeof largestRaw !== 'object' || !('value' in largestRaw)) return null;
+  const accounts = (largestRaw as { value?: unknown }).value;
+  if (!Array.isArray(accounts) || accounts.length === 0) return null;
+
+  const balances: bigint[] = [];
+  for (const entry of accounts) {
+    if (!entry || typeof entry !== 'object' || !('amount' in entry)) continue;
+    const rawAmt = (entry as { amount?: unknown }).amount;
+    if (typeof rawAmt !== 'string' || !RAW_UINT_RE.test(rawAmt)) continue;
+    balances.push(BigInt(rawAmt));
+  }
+  if (balances.length === 0) return null;
+  balances.sort((a, b) => (a > b ? -1 : a < b ? 1 : 0));
+
+  const toPct = (part: bigint): number => {
+    const roundedHundredths = (part * 10_000n + supply / 2n) / supply;
+    return Math.min(100, Math.max(0, Number(roundedHundredths) / 100));
+  };
+  const top1 = balances[0];
+  const top10ExclMax = balances.slice(1, 11).reduce((sum, v) => sum + v, 0n);
+  return {
+    top1HolderPct: toPct(top1),
+    top10ExclMaxPct: toPct(top10ExclMax)
+  };
+}
+
+function classifyQuoteSide(mint: string | null | undefined): QuoteSide | null {
+  if (!mint) return null;
+  if (mint === WSOL_MINT) return 'WSOL';
+  if (mint === USDC_MINT) return 'USDC';
+  return 'OTHER';
+}
 
 export interface LiquidityLookupPort {
   fetchPoolLiquidityUsd(pool: string): Promise<number | null>;
   fetchPoolEntrySnapshot?(pool: string): Promise<Readonly<{
     liquidityUsd: number | null;
     telemetry: EntryTelemetry;
+    poolCreatedAtMs?: number | null;
+    quoteTokenMint?: string | null;
   }>>;
 }
 
@@ -105,6 +178,10 @@ export type OpenShadowPosition = Readonly<{
   entryImpactBps: number | null;
   peakReturnPct: number;
   troughReturnPct: number;
+  peakAtMs?: number;
+  troughAtMs?: number;
+  returnAt5mPct?: number;
+  returnAt15mPct?: number;
   lastReturnPct: number;
   lastCheckedAtMs: number;
   consecutiveNoRoute: number;
@@ -135,6 +212,7 @@ export type ClosedShadowTrade = Readonly<{
   entryImpactBps: number | null;
   exitImpactBps: number | null;
   entryTelemetry?: EntryTelemetry;
+  pathTelemetry?: PathTelemetry;
 }>;
 
 export type ShadowStats = Readonly<{
@@ -175,6 +253,7 @@ export type ShadowEngineDeps = Readonly<{
   config: ShadowConfig;
   authorities: AuthorityLookupPort;
   liquidity: LiquidityLookupPort;
+  holders?: HolderLookupPort;
   jupiter: JupiterQuotePort;
   notifier: NotificationPort;
   persistence: ShadowPersistence;
@@ -495,11 +574,15 @@ export class ShadowTraderEngine {
       // 2. Check pool liquidity >= $20,000 (retry briefly if freshly graduated pool is not indexed yet).
       let liquidityUsd: number | null = null;
       let poolTelemetry: EntryTelemetry = {};
+      let poolCreatedAtMs: number | null = null;
+      let quoteTokenMint: string | null = null;
       try {
         if (this.deps.liquidity.fetchPoolEntrySnapshot) {
           const snap = await this.deps.liquidity.fetchPoolEntrySnapshot(candidate.pool);
           liquidityUsd = snap.liquidityUsd;
           poolTelemetry = snap.telemetry;
+          poolCreatedAtMs = snap.poolCreatedAtMs ?? null;
+          quoteTokenMint = snap.quoteTokenMint ?? null;
         } else {
           liquidityUsd = await this.deps.liquidity.fetchPoolLiquidityUsd(candidate.pool);
         }
@@ -608,13 +691,35 @@ export class ShadowTraderEngine {
       } catch {
         // telemetry failure must never affect trading
       }
+      // Observe-only holder concentration (never blocks entry; only called after all gates pass).
+      let top1HolderPct: number | null = null;
+      let top10ExclMaxPct: number | null = null;
+      if (this.deps.holders) {
+        try {
+          const concentration = await this.deps.holders.fetchHolderConcentration(candidate.mint);
+          if (concentration) {
+            top1HolderPct = concentration.top1HolderPct;
+            top10ExclMaxPct = concentration.top10ExclMaxPct;
+          }
+        } catch {
+          // telemetry failure must never affect trading
+        }
+      }
+
+      const openedAtMs = this.now();
+      const poolAgeSec = poolCreatedAtMs !== null && Number.isFinite(poolCreatedAtMs) && poolCreatedAtMs > 0
+        ? Math.max(0, Math.round((openedAtMs - poolCreatedAtMs) / 1_000))
+        : null;
       const entryTelemetry: EntryTelemetry = {
         ...poolTelemetry,
+        poolAgeSec,
+        quoteSide: classifyQuoteSide(quoteTokenMint),
+        top1HolderPct,
+        top10ExclMaxPct,
         roundTripSpreadBps,
         roundTripSellNoRoute
       };
 
-      const openedAtMs = this.now();
       const entrySol = Number(quote.inAmountRaw) / 1_000_000_000;
       const entryUsd = entrySol * solPriceUsd;
       const position: OpenShadowPosition = {
@@ -633,6 +738,8 @@ export class ShadowTraderEngine {
         entryImpactBps: quote.priceImpactBps,
         peakReturnPct: 0,
         troughReturnPct: 0,
+        peakAtMs: openedAtMs,
+        troughAtMs: openedAtMs,
         lastReturnPct: 0,
         lastCheckedAtMs: openedAtMs,
         consecutiveNoRoute: 0,
@@ -715,8 +822,28 @@ export class ShadowTraderEngine {
       const inLamports = Number(pos.entrySolLamports);
       const netFraction = (outLamports - inLamports) / inLamports;
       const returnPct = netFraction * 100;
+      const holdMs = Math.max(0, checkMs - pos.openedAtMs);
       const peakReturnPct = Math.max(pos.peakReturnPct, returnPct);
       const troughReturnPct = Math.min(pos.troughReturnPct, returnPct);
+      const peakAtMs = returnPct > pos.peakReturnPct ? checkMs : (pos.peakAtMs ?? pos.openedAtMs);
+      const troughAtMs = returnPct < pos.troughReturnPct ? checkMs : (pos.troughAtMs ?? pos.openedAtMs);
+      const returnAt5mPct = pos.returnAt5mPct !== undefined
+        ? pos.returnAt5mPct
+        : (holdMs >= 5 * 60_000 ? +returnPct.toFixed(4) : undefined);
+      const returnAt15mPct = pos.returnAt15mPct !== undefined
+        ? pos.returnAt15mPct
+        : (holdMs >= 15 * 60_000 ? +returnPct.toFixed(4) : undefined);
+      const updatedPos: OpenShadowPosition = {
+        ...pos,
+        peakReturnPct,
+        troughReturnPct,
+        peakAtMs,
+        troughAtMs,
+        ...(returnAt5mPct !== undefined ? { returnAt5mPct } : {}),
+        ...(returnAt15mPct !== undefined ? { returnAt15mPct } : {}),
+        lastReturnPct: returnPct,
+        lastCheckedAtMs: checkMs
+      };
 
       let exitReason: ShadowExitReason | null = null;
       if (netFraction <= -this.deps.config.stopLossFraction) {
@@ -730,7 +857,7 @@ export class ShadowTraderEngine {
       if (exitReason !== null) {
         closedCount++;
         await this.closePosition(
-          { ...pos, peakReturnPct, troughReturnPct, lastReturnPct: returnPct, lastCheckedAtMs: checkMs },
+          updatedPos,
           exitReason,
           outcome.quote.outAmountRaw,
           outcome.quote.priceImpactBps,
@@ -739,11 +866,7 @@ export class ShadowTraderEngine {
         );
       } else {
         remaining.push({
-          ...pos,
-          peakReturnPct,
-          troughReturnPct,
-          lastReturnPct: returnPct,
-          lastCheckedAtMs: checkMs,
+          ...updatedPos,
           consecutiveNoRoute: 0
         });
       }
@@ -767,6 +890,23 @@ export class ShadowTraderEngine {
     const netFraction = inLamports > 0 ? (outLamports - inLamports) / inLamports : -1;
     const returnPct = netFraction * 100;
     const pnlUsd = pos.entryUsd * netFraction;
+    const holdMs = Math.max(0, closedAtMs - pos.openedAtMs);
+    const peakReturnPct = Math.max(pos.peakReturnPct, returnPct);
+    const troughReturnPct = Math.min(pos.troughReturnPct, returnPct);
+    const peakAtMs = returnPct > pos.peakReturnPct ? closedAtMs : (pos.peakAtMs ?? pos.openedAtMs);
+    const troughAtMs = returnPct < pos.troughReturnPct ? closedAtMs : (pos.troughAtMs ?? pos.openedAtMs);
+    const returnAt5mPct = pos.returnAt5mPct !== undefined
+      ? pos.returnAt5mPct
+      : (reason !== 'RUG_NO_ROUTE' && holdMs >= 5 * 60_000 ? +returnPct.toFixed(4) : null);
+    const returnAt15mPct = pos.returnAt15mPct !== undefined
+      ? pos.returnAt15mPct
+      : (reason !== 'RUG_NO_ROUTE' && holdMs >= 15 * 60_000 ? +returnPct.toFixed(4) : null);
+    const pathTelemetry: PathTelemetry = {
+      timeToPeakMs: Math.max(0, peakAtMs - pos.openedAtMs),
+      timeToTroughMs: Math.max(0, troughAtMs - pos.openedAtMs),
+      returnAt5mPct,
+      returnAt15mPct
+    };
 
     this.rollUtcDay(closedAtMs);
     this.stats.tradesTotal++;
@@ -784,7 +924,7 @@ export class ShadowTraderEngine {
       router: pos.router,
       openedAt: new Date(pos.openedAtMs).toISOString(),
       closedAt: new Date(closedAtMs).toISOString(),
-      holdMs: Math.max(0, closedAtMs - pos.openedAtMs),
+      holdMs,
       exitReason: reason,
       entryLiquidityUsd: pos.entryLiquidityUsd,
       entrySolLamports: pos.entrySolLamports,
@@ -792,11 +932,12 @@ export class ShadowTraderEngine {
       entryUsd: +pos.entryUsd.toFixed(4),
       pnlUsd: +pnlUsd.toFixed(4),
       returnPct: +returnPct.toFixed(4),
-      peakReturnPct: +Math.max(pos.peakReturnPct, returnPct).toFixed(4),
-      troughReturnPct: +Math.min(pos.troughReturnPct, returnPct).toFixed(4),
+      peakReturnPct: +peakReturnPct.toFixed(4),
+      troughReturnPct: +troughReturnPct.toFixed(4),
       entryImpactBps: pos.entryImpactBps,
       exitImpactBps,
-      ...(pos.entryTelemetry ? { entryTelemetry: pos.entryTelemetry } : {})
+      ...(pos.entryTelemetry ? { entryTelemetry: pos.entryTelemetry } : {}),
+      pathTelemetry
     };
 
     const pnlSol = inLamports > 0 ? (outLamports - inLamports) / 1_000_000_000 : -pos.entrySol;

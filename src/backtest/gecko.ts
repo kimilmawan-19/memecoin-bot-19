@@ -186,7 +186,11 @@ export type PoolInfo = Readonly<{
   volumeM5Usd?: number | null;
   buysM5?: number | null;
   sellsM5?: number | null;
+  buyersM5?: number | null;
+  sellersM5?: number | null;
   priceChangeM5Pct?: number | null;
+  poolCreatedAtMs?: number | null;
+  quoteTokenMint?: string | null;
 }>;
 
 function parseOptionalNumber(raw: unknown, allowNegative = false): number | null {
@@ -194,6 +198,16 @@ function parseOptionalNumber(raw: unknown, allowNegative = false): number | null
   if (!Number.isFinite(num)) return null;
   if (!allowNegative && num < 0) return null;
   return num;
+}
+
+function parseQuoteTokenMint(data: Record<string, unknown> | undefined): string | null {
+  const relationships = data?.relationships as Record<string, unknown> | undefined;
+  const quoteToken = relationships?.quote_token as Record<string, unknown> | undefined;
+  const qtData = quoteToken?.data as Record<string, unknown> | undefined;
+  const rawId = qtData?.id;
+  if (typeof rawId !== 'string') return null;
+  const mint = rawId.startsWith('solana_') ? rawId.slice('solana_'.length) : rawId;
+  return validSolanaAddress(mint) ? mint : null;
 }
 
 export function parsePoolInfoPayload(payload: unknown): PoolInfo {
@@ -210,7 +224,13 @@ export function parsePoolInfoPayload(payload: unknown): PoolInfo {
   const volumeM5Usd = parseOptionalNumber(volumeUsd?.m5);
   const buysM5 = parseOptionalNumber(txnsM5?.buys);
   const sellsM5 = parseOptionalNumber(txnsM5?.sells);
+  const buyersM5 = parseOptionalNumber(txnsM5?.buyers);
+  const sellersM5 = parseOptionalNumber(txnsM5?.sellers);
   const priceChangeM5Pct = parseOptionalNumber(priceChange?.m5, true);
+  const rawCreated = attributes.pool_created_at;
+  const createdMs = typeof rawCreated === 'string' ? Date.parse(rawCreated) : Number.NaN;
+  const poolCreatedAtMs = Number.isFinite(createdMs) && createdMs > 0 ? createdMs : null;
+  const quoteTokenMint = parseQuoteTokenMint(data);
   return {
     reserveInUsd: parseOptionalNumber(attributes.reserve_in_usd),
     delisted: typeof attributes.is_pool_delist === 'boolean' ? attributes.is_pool_delist : null,
@@ -219,7 +239,11 @@ export function parsePoolInfoPayload(payload: unknown): PoolInfo {
     ...(volumeM5Usd !== null ? { volumeM5Usd } : {}),
     ...(buysM5 !== null ? { buysM5 } : {}),
     ...(sellsM5 !== null ? { sellsM5 } : {}),
-    ...(priceChangeM5Pct !== null ? { priceChangeM5Pct } : {})
+    ...(buyersM5 !== null ? { buyersM5 } : {}),
+    ...(sellersM5 !== null ? { sellersM5 } : {}),
+    ...(priceChangeM5Pct !== null ? { priceChangeM5Pct } : {}),
+    ...(poolCreatedAtMs !== null ? { poolCreatedAtMs } : {}),
+    ...(quoteTokenMint !== null ? { quoteTokenMint } : {})
   };
 }
 
