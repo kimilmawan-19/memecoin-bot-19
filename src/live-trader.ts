@@ -38,7 +38,18 @@ type CliArgs = Readonly<{
   statusIntervalSeconds: number;
   positionUsd: number;
   minLiquidityUsd: number;
+  maxLiquidityUsd: number;
   minSellsM5: number;
+  minSellersM5: number;
+  maxBuySellRatio: number;
+  ratchetActivatePct: number;
+  ratchetFloorPct: number;
+  partialExitPct: number;
+  runnerFloorPct: number;
+  runnerTrailActivatePct: number;
+  runnerTrailDropPct: number;
+  runnerTp2Pct: number;
+  stagnationMinutes: number;
   maxConcurrent: number;
   maxDailyLossUsd: number;
   maxCumulativeLossUsd: number;
@@ -48,6 +59,15 @@ function parsePositiveNumber(raw: string | undefined, flag: string): number {
   if (!raw) throw new Error(`Missing value for ${flag}`);
   const value = Number(raw);
   if (!Number.isFinite(value) || value <= 0) throw new Error(`Invalid ${flag} value`);
+  return value;
+}
+
+function parseNumberInRange(raw: string | undefined, flag: string, min: number, max: number): number {
+  if (raw === undefined || raw.trim().length === 0) throw new Error(`Missing value for ${flag}`);
+  const value = Number(raw);
+  if (!Number.isFinite(value) || value < min || value > max) {
+    throw new Error(`Invalid ${flag} value (expected ${min}..${max})`);
+  }
   return value;
 }
 
@@ -76,7 +96,18 @@ function parseArgs(argv: readonly string[]): CliArgs {
   let statusIntervalSeconds = 900;
   let positionUsd = DEFAULT_LIVE_CONFIG.positionUsd;
   let minLiquidityUsd = DEFAULT_LIVE_CONFIG.minLiquidityUsd;
+  let maxLiquidityUsd = DEFAULT_LIVE_CONFIG.maxLiquidityUsd;
   let minSellsM5 = DEFAULT_LIVE_CONFIG.minSellsM5;
+  let minSellersM5 = DEFAULT_LIVE_CONFIG.minSellersM5;
+  let maxBuySellRatio = DEFAULT_LIVE_CONFIG.maxBuySellRatio;
+  let ratchetActivatePct = DEFAULT_LIVE_CONFIG.ratchetActivateFraction * 100;
+  let ratchetFloorPct = DEFAULT_LIVE_CONFIG.ratchetFloorFraction * 100;
+  let partialExitPct = DEFAULT_LIVE_CONFIG.partialExitFraction * 100;
+  let runnerFloorPct = DEFAULT_LIVE_CONFIG.runnerStopFloorFraction * 100;
+  let runnerTrailActivatePct = DEFAULT_LIVE_CONFIG.runnerTrailActivateFraction * 100;
+  let runnerTrailDropPct = DEFAULT_LIVE_CONFIG.runnerTrailDropFraction * 100;
+  let runnerTp2Pct = DEFAULT_LIVE_CONFIG.runnerTakeProfitFraction * 100;
+  let stagnationMinutes = DEFAULT_LIVE_CONFIG.stagnationHoldMs / 60_000;
   let maxConcurrent = DEFAULT_LIVE_CONFIG.maxConcurrent;
   let maxDailyLossUsd = DEFAULT_LIVE_CONFIG.maxDailyLossUsd;
   let maxCumulativeLossUsd = DEFAULT_LIVE_CONFIG.maxCumulativeLossUsd;
@@ -95,11 +126,25 @@ function parseArgs(argv: readonly string[]): CliArgs {
     else if (arg === '--status-interval-seconds') statusIntervalSeconds = parsePositiveInt(next, arg);
     else if (arg === '--position-usd') positionUsd = parsePositiveNumber(next, arg);
     else if (arg === '--min-liquidity-usd') minLiquidityUsd = parsePositiveNumber(next, arg);
+    else if (arg === '--max-liquidity-usd') maxLiquidityUsd = parseNumberInRange(next, arg, 0, 100_000_000);
     else if (arg === '--min-sells-m5') minSellsM5 = parseNonNegInt(next, arg);
+    else if (arg === '--min-sellers-m5') minSellersM5 = parseNonNegInt(next, arg);
+    else if (arg === '--max-buy-sell-ratio') maxBuySellRatio = parseNumberInRange(next, arg, 0, 1_000);
+    else if (arg === '--ratchet-activate-pct') ratchetActivatePct = parseNumberInRange(next, arg, 0, 100);
+    else if (arg === '--ratchet-floor-pct') ratchetFloorPct = parseNumberInRange(next, arg, -50, 50);
+    else if (arg === '--partial-exit-pct') partialExitPct = parseNumberInRange(next, arg, 0, 95);
+    else if (arg === '--runner-floor-pct') runnerFloorPct = parseNumberInRange(next, arg, -50, 100);
+    else if (arg === '--runner-trail-activate-pct') runnerTrailActivatePct = parseNumberInRange(next, arg, 0, 500);
+    else if (arg === '--runner-trail-drop-pct') runnerTrailDropPct = parseNumberInRange(next, arg, 0, 90);
+    else if (arg === '--runner-tp2-pct') runnerTp2Pct = parseNumberInRange(next, arg, 0, 1_000);
+    else if (arg === '--stagnation-minutes') stagnationMinutes = parseNumberInRange(next, arg, 0, 720);
     else if (arg === '--max-concurrent') maxConcurrent = parsePositiveInt(next, arg);
     else if (arg === '--max-daily-loss-usd') maxDailyLossUsd = parsePositiveNumber(next, arg);
     else if (arg === '--max-cumulative-loss-usd') maxCumulativeLossUsd = parsePositiveNumber(next, arg);
     else throw new Error(`Unknown argument: ${arg}`);
+  }
+  if (maxLiquidityUsd !== 0 && maxLiquidityUsd <= minLiquidityUsd) {
+    throw new Error('--max-liquidity-usd must be 0 or greater than --min-liquidity-usd');
   }
   if (pollSeconds < 2 || pollSeconds > 60) throw new Error('--poll-seconds must be between 2 and 60');
   if (maxConcurrent > 3) throw new Error('--max-concurrent exceeds micro-pilot cap (3)');
@@ -108,8 +153,10 @@ function parseArgs(argv: readonly string[]): CliArgs {
   }
   return {
     confirmLive, journalPath, statePath, tradesPath, walletPath, rpcUrl,
-    pollSeconds, statusIntervalSeconds, positionUsd, minLiquidityUsd, minSellsM5,
-    maxConcurrent, maxDailyLossUsd, maxCumulativeLossUsd
+    pollSeconds, statusIntervalSeconds, positionUsd, minLiquidityUsd, maxLiquidityUsd,
+    minSellsM5, minSellersM5, maxBuySellRatio, ratchetActivatePct, ratchetFloorPct,
+    partialExitPct, runnerFloorPct, runnerTrailActivatePct, runnerTrailDropPct, runnerTp2Pct,
+    stagnationMinutes, maxConcurrent, maxDailyLossUsd, maxCumulativeLossUsd
   };
 }
 
@@ -147,12 +194,16 @@ function makeGeckoLiquiditySource(gecko: GeckoTerminalClient): LiquidityLookupPo
       if (info.delisted === true) return { liquidityUsd: null, telemetry: {} };
       return {
         liquidityUsd: info.reserveInUsd,
+        poolCreatedAtMs: info.poolCreatedAtMs ?? null,
+        quoteTokenMint: info.quoteTokenMint ?? null,
         telemetry: {
           fdvUsd: info.fdvUsd ?? null,
           marketCapUsd: info.marketCapUsd ?? null,
           volumeM5Usd: info.volumeM5Usd ?? null,
           buysM5: info.buysM5 ?? null,
           sellsM5: info.sellsM5 ?? null,
+          buyersM5: info.buyersM5 ?? null,
+          sellersM5: info.sellersM5 ?? null,
           priceChangeM5Pct: info.priceChangeM5Pct ?? null
         }
       };
@@ -257,7 +308,18 @@ async function main(): Promise<void> {
     ...DEFAULT_LIVE_CONFIG,
     positionUsd: args.positionUsd,
     minLiquidityUsd: args.minLiquidityUsd,
+    maxLiquidityUsd: args.maxLiquidityUsd,
     minSellsM5: args.minSellsM5,
+    minSellersM5: args.minSellersM5,
+    maxBuySellRatio: args.maxBuySellRatio,
+    ratchetActivateFraction: args.ratchetActivatePct / 100,
+    ratchetFloorFraction: args.ratchetFloorPct / 100,
+    partialExitFraction: args.partialExitPct / 100,
+    runnerStopFloorFraction: args.runnerFloorPct / 100,
+    runnerTrailActivateFraction: args.runnerTrailActivatePct / 100,
+    runnerTrailDropFraction: args.runnerTrailDropPct / 100,
+    runnerTakeProfitFraction: args.runnerTp2Pct / 100,
+    stagnationHoldMs: Math.round(args.stagnationMinutes * 60_000),
     maxConcurrent: args.maxConcurrent,
     maxDailyLossUsd: args.maxDailyLossUsd,
     maxCumulativeLossUsd: args.maxCumulativeLossUsd
@@ -290,7 +352,13 @@ async function main(): Promise<void> {
     solBalance: +solBalance.toFixed(6),
     positionUsd: config.positionUsd,
     minLiquidityUsd: config.minLiquidityUsd,
+    maxLiquidityUsd: config.maxLiquidityUsd,
     minSellsM5: config.minSellsM5,
+    minSellersM5: config.minSellersM5,
+    maxBuySellRatio: config.maxBuySellRatio,
+    ratchetActivateFraction: config.ratchetActivateFraction,
+    partialExitFraction: config.partialExitFraction,
+    stagnationHoldMs: config.stagnationHoldMs,
     maxConcurrent: config.maxConcurrent,
     maxDailyLossUsd: config.maxDailyLossUsd,
     maxCumulativeLossUsd: config.maxCumulativeLossUsd,
@@ -299,10 +367,20 @@ async function main(): Promise<void> {
   });
 
   if (notifier.enabled) {
-    const sellsRule = config.minSellsM5 > 0 ? ` | sells5m &gt;= ${config.minSellsM5}` : '';
+    const liqRule = config.maxLiquidityUsd > 0
+      ? `liq $${Math.round(config.minLiquidityUsd / 1000)}k-$${Math.round(config.maxLiquidityUsd / 1000)}k`
+      : `liq &gt;= $${Math.round(config.minLiquidityUsd).toLocaleString('en-US')}`;
+    const entryParts = [liqRule];
+    if (config.minSellsM5 > 0) entryParts.push(`sells5m &gt;= ${config.minSellsM5}`);
+    if (config.minSellersM5 > 0) entryParts.push(`sellers5m &gt;= ${config.minSellersM5}`);
+    if (config.maxBuySellRatio > 0) entryParts.push(`B/S &lt; ${config.maxBuySellRatio}`);
+    const exitRule = config.partialExitFraction > 0
+      ? `SL-35% | Ratchet+${Math.round(config.ratchetActivateFraction * 100)}% | TP1+${Math.round(config.takeProfitFraction * 100)}%(${Math.round(config.partialExitFraction * 100)}%) | TP2+${Math.round(config.runnerTakeProfitFraction * 100)}%`
+      : '-35%/+50%/3h';
+    const stagRule = config.stagnationHoldMs > 0 ? ` | stag ${Math.round(config.stagnationHoldMs / 60_000)}m` : '';
     await notifier.sendHtml([
       '🟢 <b>[LIVE] Micro-Pilot Trader Started</b>',
-      `Rule: <code>liq &gt;= $${Math.round(config.minLiquidityUsd).toLocaleString('en-US')}${sellsRule} | +60s | -35%/+50%/3h</code>`,
+      `Rule: <code>${entryParts.join(' | ')} | +60s | ${exitRule}${stagRule}</code>`,
       `Size: <b>$${config.positionUsd.toFixed(2)}</b> | Slots: <b>${config.maxConcurrent}</b> | Poll: <b>${args.pollSeconds}s</b>`,
       `Wallet: <code>${escapeHtml(signer.publicKey)}</code> (<b>${solBalance.toFixed(4)} SOL</b>)`,
       `Kill-switch: daily <code>-$${config.maxDailyLossUsd}</code> | total <code>-$${config.maxCumulativeLossUsd}</code>`

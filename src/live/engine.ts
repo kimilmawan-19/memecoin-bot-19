@@ -12,12 +12,16 @@ import {
 } from '../execution/jupiter/swap-v2-exec.ts';
 import {
   buildEntryKeyboard, buildExitKeyboard, formatAlertMessage, formatEntryMessage,
-  formatExitMessage, type NotificationPort, type SendMessageOptions
+  formatExitMessage, formatPartialExitMessage, type NotificationPort, type SendMessageOptions,
+  type TradeExitReason
 } from '../notifications/telegram.ts';
 
 export type LiveConfig = Readonly<{
   minLiquidityUsd: number;
+  maxLiquidityUsd: number;
   minSellsM5: number;
+  minSellersM5: number;
+  maxBuySellRatio: number;
   entryDelayMs: number;
   maxEntryAgeMs: number;
   liquidityRetryDelayMs: number;
@@ -34,6 +38,16 @@ export type LiveConfig = Readonly<{
   allowGasless: boolean;
   stopLossFraction: number;
   takeProfitFraction: number;
+  ratchetActivateFraction: number;
+  ratchetFloorFraction: number;
+  partialExitFraction: number;
+  runnerStopFloorFraction: number;
+  runnerTrailActivateFraction: number;
+  runnerTrailDropFraction: number;
+  runnerTakeProfitFraction: number;
+  stagnationHoldMs: number;
+  stagnationMaxPeakFraction: number;
+  stagnationMaxReturnFraction: number;
   maxHoldMs: number;
   maxConcurrent: number;
   maxDailyLossUsd: number;
@@ -44,7 +58,10 @@ export type LiveConfig = Readonly<{
 
 export const DEFAULT_LIVE_CONFIG: LiveConfig = Object.freeze({
   minLiquidityUsd: 20_000,
+  maxLiquidityUsd: 0,
   minSellsM5: 0,
+  minSellersM5: 0,
+  maxBuySellRatio: 0,
   entryDelayMs: 60_000,
   maxEntryAgeMs: 10 * 60_000,
   liquidityRetryDelayMs: 60_000,
@@ -61,6 +78,16 @@ export const DEFAULT_LIVE_CONFIG: LiveConfig = Object.freeze({
   allowGasless: true,
   stopLossFraction: 0.35,
   takeProfitFraction: 0.50,
+  ratchetActivateFraction: 0,
+  ratchetFloorFraction: -0.05,
+  partialExitFraction: 0,
+  runnerStopFloorFraction: 0.05,
+  runnerTrailActivateFraction: 0.60,
+  runnerTrailDropFraction: 0.20,
+  runnerTakeProfitFraction: 1.50,
+  stagnationHoldMs: 0,
+  stagnationMaxPeakFraction: 0.08,
+  stagnationMaxReturnFraction: 0.05,
   maxHoldMs: 3 * 3_600_000,
   maxConcurrent: 3,
   maxDailyLossUsd: 10,
@@ -101,9 +128,15 @@ export type OpenLivePosition = Readonly<{
   lastReturnPct: number;
   lastCheckedAtMs: number;
   consecutiveNoRoute: number;
+  slRatcheted?: boolean;
+  partialExited?: boolean;
+  remainingTokensRaw?: string;
+  remainingEntrySolLamports?: string;
+  realizedSolLamports?: string;
+  partialExitTxSignature?: string;
 }>;
 
-export type LiveExitReason = 'TARGET' | 'STOP' | 'MAX_HOLD' | 'RUG_NO_ROUTE';
+export type LiveExitReason = TradeExitReason;
 
 export type ClosedLiveTrade = Readonly<{
   v: 1;
@@ -129,6 +162,9 @@ export type ClosedLiveTrade = Readonly<{
   entryTxSignature: string;
   exitTxSignature: string | null;
   unresolved: boolean;
+  partialExited?: boolean;
+  partialRealizedSolLamports?: string;
+  partialExitTxSignature?: string;
 }>;
 
 export type LiveStats = Readonly<{
@@ -578,12 +614,16 @@ export class LiveTraderEngine {
 
       // 2. Pool liquidity & organic m5 sell-activity check.
       let liquidityUsd: number | null = null;
+      let buysM5: number | null = null;
       let sellsM5: number | null = null;
+      let sellersM5: number | null = null;
       try {
         if (this.deps.liquidity.fetchPoolEntrySnapshot) {
           const snap = await this.deps.liquidity.fetchPoolEntrySnapshot(candidate.pool);
           liquidityUsd = snap.liquidityUsd;
+          buysM5 = snap.telemetry.buysM5 ?? null;
           sellsM5 = snap.telemetry.sellsM5 ?? null;
+          sellersM5 = snap.telemetry.sellersM5 ?? null;
         } else {
           liquidityUsd = await this.deps.liquidity.fetchPoolLiquidityUsd(candidate.pool);
         }
@@ -615,6 +655,10 @@ export class LiveTraderEngine {
         this.recordSkip('LIQUIDITY_BELOW_MINIMUM');
         continue;
       }
+      if (this.deps.config.maxLiquidityUsd > 0 && liquidityUsd > this.deps.config.maxLiquidityUsd) {
+        this.recordSkip('LIQUIDITY_ABOVE_MAXIMUM');
+        continue;
+      }
       if (this.deps.config.minSellsM5 > 0) {
         if (sellsM5 === null) {
           if (candidate.liquidityRetries < this.deps.config.maxLiquidityRetries) {
@@ -630,6 +674,42 @@ export class LiveTraderEngine {
         }
         if (sellsM5 < this.deps.config.minSellsM5) {
           this.recordSkip('SELLS_M5_BELOW_MINIMUM');
+          continue;
+        }
+      }
+      if (this.deps.config.minSellersM5 > 0) {
+        if (sellersM5 === null) {
+          if (candidate.liquidityRetries < this.deps.config.maxLiquidityRetries) {
+            this.pending.push({
+              ...candidate,
+              liquidityRetries: candidate.liquidityRetries + 1,
+              evaluateAtMs: this.now() + this.deps.config.liquidityRetryDelayMs
+            });
+            continue;
+          }
+          this.recordSkip('SELLERS_M5_UNAVAILABLE');
+          continue;
+        }
+        if (sellersM5 < this.deps.config.minSellersM5) {
+          this.recordSkip('SELLERS_M5_BELOW_MINIMUM');
+          continue;
+        }
+      }
+      if (this.deps.config.maxBuySellRatio > 0) {
+        if (buysM5 === null || sellsM5 === null) {
+          if (candidate.liquidityRetries < this.deps.config.maxLiquidityRetries) {
+            this.pending.push({
+              ...candidate,
+              liquidityRetries: candidate.liquidityRetries + 1,
+              evaluateAtMs: this.now() + this.deps.config.liquidityRetryDelayMs
+            });
+            continue;
+          }
+          this.recordSkip('BUY_SELL_RATIO_UNAVAILABLE');
+          continue;
+        }
+        if (sellsM5 <= 0 || buysM5 / sellsM5 >= this.deps.config.maxBuySellRatio) {
+          this.recordSkip('BUY_SELL_RATIO_TOO_HIGH');
           continue;
         }
       }
@@ -782,19 +862,122 @@ export class LiveTraderEngine {
     return opened;
   }
 
+  private async executeLiveSellSwap(
+    pos: OpenLivePosition,
+    sellTokensRaw: string,
+    sellSlippageBps: number
+  ): Promise<
+    | Readonly<{ status: 'confirmed'; priceImpactBps: number | null; outAmountRaw: string; signature: string; totalOutputAmountRaw: string }>
+    | Readonly<{ status: 'unknown' }>
+    | Readonly<{ status: 'failed'; reason: string }>
+  > {
+    const sellLimits: SwapGuardLimits = {
+      maxPriceImpactBps: this.deps.config.maxExitImpactBps,
+      maxSlippageBps: sellSlippageBps,
+      maxFeeLamports: this.deps.config.maxFeeLamports,
+      allowGasless: this.deps.config.allowGasless
+    };
+
+    let excludeDexes: readonly string[] = [];
+    let excludeRouters: readonly string[] = [];
+    let sellFailureReason = 'sell_failed';
+
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      let sellOrder;
+      try {
+        sellOrder = await this.deps.executor.requestOrder({
+          inputMint: pos.mint,
+          outputMint: WSOL_MINT,
+          amountRaw: sellTokensRaw,
+          taker: this.deps.signer.publicKey,
+          slippageBps: sellSlippageBps,
+          ...(excludeDexes.length > 0 ? { excludeDexes } : {}),
+          ...(excludeRouters.length > 0 ? { excludeRouters } : {})
+        });
+      } catch {
+        if (attempt === 1) sellFailureReason = 'order_transport_error';
+        break;
+      }
+      if (sellOrder.status !== 'ok') {
+        if (attempt === 1) sellFailureReason = sellOrder.status;
+        break;
+      }
+
+      let signedSell;
+      try {
+        signedSell = validateAndSignSwapOrder(sellOrder.order, this.deps.signer, sellLimits);
+      } catch (error) {
+        sellFailureReason = error instanceof Error ? error.message : 'sell_guard_rejected';
+        break;
+      }
+
+      const execSell = await this.deps.executor.executeOrder({
+        signedTransactionBase64: signedSell.signedTransactionBase64,
+        requestId: sellOrder.order.requestId,
+        lastValidBlockHeight: sellOrder.order.lastValidBlockHeight
+      });
+
+      if (execSell.status === 'UNKNOWN') {
+        this.unresolvedOrder = {
+          side: 'SELL',
+          mint: pos.mint,
+          at: new Date(this.now()).toISOString(),
+          reason: execSell.reason
+        };
+        await this.recordExecutionFailure('SELL', pos.mint, execSell.reason);
+        await this.tripKillSwitch('UNRESOLVED_ORDER', [
+          `SELL ${pos.mint} status UNKNOWN (${execSell.reason})`,
+          'Periksa Solscan & saldo burner sebelum restart.'
+        ]);
+        return { status: 'unknown' };
+      }
+      if (execSell.status === 'CONFIRMED') {
+        return {
+          status: 'confirmed',
+          priceImpactBps: sellOrder.order.priceImpactBps,
+          outAmountRaw: sellOrder.order.outAmountRaw,
+          signature: execSell.signature,
+          totalOutputAmountRaw: execSell.totalOutputAmountRaw
+        };
+      }
+
+      sellFailureReason = execSell.reason;
+      if (attempt === 1 && isRetryableProgramFailure(execSell)) {
+        const nextExclusions = deriveRetryExclusion(sellOrder.order, excludeDexes, excludeRouters);
+        if (nextExclusions) {
+          excludeDexes = nextExclusions.excludeDexes;
+          excludeRouters = nextExclusions.excludeRouters;
+          await this.deps.persistence.onEvent?.({
+            mode: 'live-sell-retry',
+            mint: pos.mint,
+            code: execSell.code,
+            excludeDexes,
+            excludeRouters
+          });
+          continue;
+        }
+      }
+      break;
+    }
+
+    return { status: 'failed', reason: sellFailureReason };
+  }
+
   async pollOpenPositions(): Promise<number> {
     if (this.openPositions.length === 0) return 0;
     const remaining: OpenLivePosition[] = [];
     let closedCount = 0;
 
+    const cfg = this.deps.config;
     for (const pos of this.openPositions) {
+      const activeTokensRaw = pos.remainingTokensRaw ?? pos.entryTokensRaw;
       let quoteOutcome;
       try {
         quoteOutcome = await this.deps.quoteClient.quoteOrder({
           inputMint: pos.mint,
           outputMint: WSOL_MINT,
-          amountRaw: pos.entryTokensRaw,
-          slippageBps: this.deps.config.exitSlippageBps
+          amountRaw: activeTokensRaw,
+          slippageBps: cfg.exitSlippageBps
         });
       } catch {
         remaining.push(pos);
@@ -806,7 +989,7 @@ export class LiveTraderEngine {
 
       if (quoteOutcome.status === 'no_route') {
         const misses = pos.consecutiveNoRoute + 1;
-        if (misses >= this.deps.config.rugNoRouteConfirmPolls) {
+        if (misses >= cfg.rugNoRouteConfirmPolls) {
           closedCount++;
           await this.recordClosedTrade(pos, 'RUG_NO_ROUTE', '0', null, null, true, checkMs, remaining.length);
           continue;
@@ -816,151 +999,218 @@ export class LiveTraderEngine {
       }
 
       const outLamports = Number(quoteOutcome.quote.outAmountRaw);
-      const inLamports = Number(pos.entrySolLamports);
-      const netFraction = (outLamports - inLamports) / inLamports;
+      const remInLamports = Number(pos.remainingEntrySolLamports ?? pos.entrySolLamports);
+      const netFraction = remInLamports > 0 ? (outLamports - remInLamports) / remInLamports : -1;
       const returnPct = netFraction * 100;
+      const holdMs = Math.max(0, checkMs - pos.openedAtMs);
       const peakReturnPct = Math.max(pos.peakReturnPct, returnPct);
       const troughReturnPct = Math.min(pos.troughReturnPct, returnPct);
+      const nowRatcheted = pos.partialExited === true ||
+        pos.slRatcheted === true ||
+        (cfg.ratchetActivateFraction > 0 && (peakReturnPct / 100) >= cfg.ratchetActivateFraction);
+      const updatedPos: OpenLivePosition = {
+        ...pos,
+        peakReturnPct,
+        troughReturnPct,
+        ...(nowRatcheted ? { slRatcheted: true } : {}),
+        lastReturnPct: returnPct,
+        lastCheckedAtMs: checkMs
+      };
 
       let exitReason: LiveExitReason | null = null;
-      if (netFraction <= -this.deps.config.stopLossFraction) exitReason = 'STOP';
-      else if (netFraction >= this.deps.config.takeProfitFraction) exitReason = 'TARGET';
-      else if (checkMs >= pos.deadlineMs) exitReason = 'MAX_HOLD';
+      let wantsPartialExit = false;
+
+      if (pos.partialExited === true) {
+        const peakMult = 1 + peakReturnPct / 100;
+        const currMult = 1 + returnPct / 100;
+        const dropFromPeak = peakMult > 0 ? (peakMult - currMult) / peakMult : 0;
+        if (cfg.runnerTakeProfitFraction > 0 && netFraction >= cfg.runnerTakeProfitFraction) {
+          exitReason = 'RUNNER_TP';
+        } else if (netFraction <= cfg.runnerStopFloorFraction) {
+          exitReason = 'RUNNER_STOP';
+        } else if (
+          cfg.runnerTrailActivateFraction > 0 &&
+          cfg.runnerTrailDropFraction > 0 &&
+          (peakReturnPct / 100) >= cfg.runnerTrailActivateFraction &&
+          dropFromPeak >= cfg.runnerTrailDropFraction
+        ) {
+          exitReason = 'RUNNER_TRAIL';
+        } else if (checkMs >= pos.deadlineMs) {
+          exitReason = 'MAX_HOLD';
+        }
+      } else {
+        if (netFraction <= -cfg.stopLossFraction) {
+          exitReason = 'STOP';
+        } else if (nowRatcheted && netFraction <= cfg.ratchetFloorFraction) {
+          exitReason = 'RATCHET_STOP';
+        } else if (netFraction >= cfg.takeProfitFraction) {
+          if (cfg.partialExitFraction > 0 && cfg.partialExitFraction < 1) {
+            wantsPartialExit = true;
+          } else {
+            exitReason = 'TARGET';
+          }
+        } else if (checkMs >= pos.deadlineMs) {
+          exitReason = 'MAX_HOLD';
+        } else if (
+          cfg.stagnationHoldMs > 0 &&
+          holdMs >= cfg.stagnationHoldMs &&
+          (peakReturnPct / 100) < cfg.stagnationMaxPeakFraction &&
+          netFraction < cfg.stagnationMaxReturnFraction
+        ) {
+          exitReason = 'TIME_STOP';
+        }
+      }
+
+      if (wantsPartialExit) {
+        let actualBal = BigInt(activeTokensRaw);
+        try {
+          const bal = await this.deps.rpc.getTokenBalanceRaw(this.deps.signer.publicKey, pos.mint);
+          if (bal > 0n) actualBal = bal;
+        } catch {
+          // fallback to tracked activeTokensRaw
+        }
+        const bps = BigInt(Math.round(cfg.partialExitFraction * 10_000));
+        const soldTokens = (actualBal * bps) / 10_000n;
+        const estLeftTokens = actualBal - soldTokens;
+        const totalCost = BigInt(pos.remainingEntrySolLamports ?? pos.entrySolLamports);
+        const soldCost = actualBal > 0n ? (totalCost * soldTokens) / actualBal : 0n;
+        const leftCost = totalCost - soldCost;
+        if (soldTokens > 0n && estLeftTokens > 0n && leftCost > 0n) {
+          const swap = await this.executeLiveSellSwap(pos, soldTokens.toString(), cfg.exitSlippageBps);
+          if (swap.status === 'unknown') {
+            remaining.push(pos);
+            continue;
+          }
+          if (swap.status === 'failed') {
+            await this.recordExecutionFailure('SELL', pos.mint, swap.reason);
+            remaining.push(updatedPos);
+            continue;
+          }
+          const partialOutStr = swap.totalOutputAmountRaw !== '0' ? swap.totalOutputAmountRaw : swap.outAmountRaw;
+          const partialOut = BigInt(partialOutStr);
+          let leftTokens = estLeftTokens;
+          try {
+            const postBal = await this.deps.rpc.getTokenBalanceRaw(this.deps.signer.publicKey, pos.mint);
+            if (postBal > 0n) leftTokens = postBal;
+          } catch {
+            // fallback to estLeftTokens
+          }
+          if (leftTokens > 0n) {
+            const nextRealized = (BigInt(pos.realizedSolLamports ?? '0') + partialOut).toString();
+            const lockedPnlSol = Number(partialOut - soldCost) / 1_000_000_000;
+            const lockedPnlUsd = lockedPnlSol * pos.entrySolPriceUsd;
+            const soldPct = Math.round(cfg.partialExitFraction * 100);
+            remaining.push({
+              ...updatedPos,
+              slRatcheted: true,
+              partialExited: true,
+              remainingTokensRaw: leftTokens.toString(),
+              remainingEntrySolLamports: leftCost.toString(),
+              realizedSolLamports: nextRealized,
+              partialExitTxSignature: swap.signature,
+              consecutiveNoRoute: 0
+            });
+            await this.deps.persistence.onEvent?.({
+              mode: 'live-partial-exit',
+              id: pos.id,
+              mint: pos.mint,
+              tx: swap.signature,
+              soldPct,
+              returnPct: +returnPct.toFixed(2),
+              lockedPnlUsd: +lockedPnlUsd.toFixed(2),
+              lockedPnlSol: +lockedPnlSol.toFixed(6),
+              remainingTokensRaw: leftTokens.toString()
+            });
+            const openCountNow = Math.max(remaining.length, this.openPositions.length - closedCount);
+            await this.notifySafe(formatPartialExitMessage({
+              mode: 'LIVE',
+              mint: pos.mint,
+              soldPct,
+              triggerReturnPct: returnPct,
+              lockedPnlUsd,
+              lockedPnlSol,
+              runnerFloorPct: cfg.runnerStopFloorFraction * 100,
+              runnerTrailDropPct: cfg.runnerTrailDropFraction * 100,
+              runnerTp2Pct: cfg.runnerTakeProfitFraction * 100,
+              openCount: openCountNow,
+              maxConcurrent: cfg.maxConcurrent,
+              txSignature: swap.signature
+            }), {
+              replyMarkup: buildExitKeyboard({
+                mode: 'LIVE',
+                reason: 'TARGET',
+                mint: pos.mint,
+                holdMs,
+                returnPct,
+                pnlUsd: lockedPnlUsd,
+                pnlSol: lockedPnlSol,
+                dailyPnlUsd: this.stats.dailyPnlUsd,
+                cumulativePnlUsd: this.stats.cumulativePnlUsd,
+                openCount: openCountNow,
+                maxConcurrent: cfg.maxConcurrent,
+                txSignature: swap.signature
+              })
+            });
+            continue;
+          }
+          closedCount++;
+          await this.recordClosedTrade(
+            updatedPos,
+            'TARGET',
+            partialOutStr,
+            swap.priceImpactBps,
+            swap.signature,
+            false,
+            this.now(),
+            remaining.length
+          );
+          continue;
+        }
+        exitReason = 'TARGET';
+      }
 
       if (exitReason === null) {
         remaining.push({
-          ...pos,
-          peakReturnPct,
-          troughReturnPct,
-          lastReturnPct: returnPct,
-          lastCheckedAtMs: checkMs,
+          ...updatedPos,
           consecutiveNoRoute: 0
         });
         continue;
       }
 
-      const sellSlippage = exitReason === 'STOP'
-        ? this.deps.config.stopExitSlippageBps
-        : this.deps.config.exitSlippageBps;
+      const sellSlippage = exitReason === 'STOP' || exitReason === 'RATCHET_STOP' || exitReason === 'RUNNER_STOP'
+        ? cfg.stopExitSlippageBps
+        : cfg.exitSlippageBps;
 
-      // Refresh exact on-chain balance before selling when possible.
-      let sellTokensRaw = pos.entryTokensRaw;
+      // Refresh exact remaining on-chain balance before selling when possible.
+      let sellTokensRaw = activeTokensRaw;
       try {
         const bal = await this.deps.rpc.getTokenBalanceRaw(this.deps.signer.publicKey, pos.mint);
         if (bal > 0n) sellTokensRaw = bal.toString();
       } catch {
-        // fallback to tracked entryTokensRaw
+        // fallback to tracked activeTokensRaw
       }
 
-      const sellLimits: SwapGuardLimits = {
-        maxPriceImpactBps: this.deps.config.maxExitImpactBps,
-        maxSlippageBps: sellSlippage,
-        maxFeeLamports: this.deps.config.maxFeeLamports,
-        allowGasless: this.deps.config.allowGasless
-      };
-
-      let excludeDexes: readonly string[] = [];
-      let excludeRouters: readonly string[] = [];
-      let confirmedSellOrder: { priceImpactBps: number | null; outAmountRaw: string } | null = null;
-      let confirmedExecSell: { signature: string; totalOutputAmountRaw: string } | null = null;
-      let sellFailureReason: string | null = null;
-      let sellUnknown = false;
-
-      for (let attempt = 1; attempt <= 2; attempt++) {
-        let sellOrder;
-        try {
-          sellOrder = await this.deps.executor.requestOrder({
-            inputMint: pos.mint,
-            outputMint: WSOL_MINT,
-            amountRaw: sellTokensRaw,
-            taker: this.deps.signer.publicKey,
-            slippageBps: sellSlippage,
-            ...(excludeDexes.length > 0 ? { excludeDexes } : {}),
-            ...(excludeRouters.length > 0 ? { excludeRouters } : {})
-          });
-        } catch {
-          if (attempt === 1) sellFailureReason = 'order_transport_error';
-          break;
-        }
-        if (sellOrder.status !== 'ok') {
-          if (attempt === 1) sellFailureReason = sellOrder.status;
-          break;
-        }
-
-        let signedSell;
-        try {
-          signedSell = validateAndSignSwapOrder(sellOrder.order, this.deps.signer, sellLimits);
-        } catch (error) {
-          sellFailureReason = error instanceof Error ? error.message : 'sell_guard_rejected';
-          break;
-        }
-
-        const execSell = await this.deps.executor.executeOrder({
-          signedTransactionBase64: signedSell.signedTransactionBase64,
-          requestId: sellOrder.order.requestId,
-          lastValidBlockHeight: sellOrder.order.lastValidBlockHeight
-        });
-
-        if (execSell.status === 'UNKNOWN') {
-          this.unresolvedOrder = {
-            side: 'SELL',
-            mint: pos.mint,
-            at: new Date(this.now()).toISOString(),
-            reason: execSell.reason
-          };
-          await this.recordExecutionFailure('SELL', pos.mint, execSell.reason);
-          await this.tripKillSwitch('UNRESOLVED_ORDER', [
-            `SELL ${pos.mint} status UNKNOWN (${execSell.reason})`,
-            'Periksa Solscan & saldo burner sebelum restart.'
-          ]);
-          sellUnknown = true;
-          break;
-        }
-        if (execSell.status === 'CONFIRMED') {
-          confirmedSellOrder = sellOrder.order;
-          confirmedExecSell = execSell;
-          break;
-        }
-
-        sellFailureReason = execSell.reason;
-        if (attempt === 1 && isRetryableProgramFailure(execSell)) {
-          const nextExclusions = deriveRetryExclusion(sellOrder.order, excludeDexes, excludeRouters);
-          if (nextExclusions) {
-            excludeDexes = nextExclusions.excludeDexes;
-            excludeRouters = nextExclusions.excludeRouters;
-            await this.deps.persistence.onEvent?.({
-              mode: 'live-sell-retry',
-              mint: pos.mint,
-              code: execSell.code,
-              excludeDexes,
-              excludeRouters
-            });
-            continue;
-          }
-        }
-        break;
-      }
-
-      if (sellUnknown) {
-        remaining.push({ ...pos, peakReturnPct, troughReturnPct, lastReturnPct: returnPct, lastCheckedAtMs: checkMs });
+      const swap = await this.executeLiveSellSwap(pos, sellTokensRaw, sellSlippage);
+      if (swap.status === 'unknown') {
+        remaining.push(updatedPos);
         continue;
       }
-      if (!confirmedSellOrder || !confirmedExecSell) {
-        await this.recordExecutionFailure('SELL', pos.mint, sellFailureReason ?? 'sell_failed');
-        remaining.push({ ...pos, peakReturnPct, troughReturnPct, lastReturnPct: returnPct, lastCheckedAtMs: checkMs });
+      if (swap.status === 'failed') {
+        await this.recordExecutionFailure('SELL', pos.mint, swap.reason);
+        remaining.push(updatedPos);
         continue;
       }
 
-      const exitLamports = confirmedExecSell.totalOutputAmountRaw !== '0'
-        ? confirmedExecSell.totalOutputAmountRaw
-        : confirmedSellOrder.outAmountRaw;
+      const exitLamports = swap.totalOutputAmountRaw !== '0'
+        ? swap.totalOutputAmountRaw
+        : swap.outAmountRaw;
       closedCount++;
       await this.recordClosedTrade(
-        { ...pos, peakReturnPct, troughReturnPct, lastReturnPct: returnPct, lastCheckedAtMs: checkMs },
+        updatedPos,
         exitReason,
         exitLamports,
-        confirmedSellOrder.priceImpactBps,
-        confirmedExecSell.signature,
+        swap.priceImpactBps,
+        swap.signature,
         false,
         this.now(),
         remaining.length
@@ -982,8 +1232,10 @@ export class LiveTraderEngine {
     closedAtMs: number,
     remainingOpenCount: number
   ): Promise<void> {
+    const bankedLamports = BigInt(pos.realizedSolLamports ?? '0');
+    const totalExitSolLamports = (bankedLamports + BigInt(exitSolLamports)).toString();
     const inLamports = Number(pos.entrySolLamports);
-    const outLamports = Number(exitSolLamports);
+    const outLamports = Number(totalExitSolLamports);
     const netFraction = inLamports > 0 ? (outLamports - inLamports) / inLamports : -1;
     const returnPct = netFraction * 100;
     const pnlUsd = pos.entryUsd * netFraction;
@@ -1008,7 +1260,7 @@ export class LiveTraderEngine {
       exitReason: reason,
       entryLiquidityUsd: pos.entryLiquidityUsd,
       entrySolLamports: pos.entrySolLamports,
-      exitSolLamports,
+      exitSolLamports: totalExitSolLamports,
       entryUsd: +pos.entryUsd.toFixed(4),
       pnlUsd: +pnlUsd.toFixed(4),
       returnPct: +returnPct.toFixed(4),
@@ -1018,7 +1270,12 @@ export class LiveTraderEngine {
       exitImpactBps,
       entryTxSignature: pos.entryTxSignature,
       exitTxSignature,
-      unresolved
+      unresolved,
+      ...(pos.partialExited ? {
+        partialExited: true,
+        partialRealizedSolLamports: bankedLamports.toString(),
+        ...(pos.partialExitTxSignature ? { partialExitTxSignature: pos.partialExitTxSignature } : {})
+      } : {})
     };
 
     const pnlSol = inLamports > 0 ? (outLamports - inLamports) / 1_000_000_000 : -pos.entrySol;

@@ -246,9 +246,20 @@ export type EntryNotificationData = Readonly<{
   txSignature?: string | null;
 }>;
 
+export type TradeExitReason =
+  | 'TARGET'
+  | 'RUNNER_TP'
+  | 'RUNNER_TRAIL'
+  | 'RUNNER_STOP'
+  | 'RATCHET_STOP'
+  | 'TIME_STOP'
+  | 'STOP'
+  | 'MAX_HOLD'
+  | 'RUG_NO_ROUTE';
+
 export type ExitNotificationData = Readonly<{
   mode: 'SHADOW' | 'LIVE';
-  reason: 'TARGET' | 'STOP' | 'MAX_HOLD' | 'RUG_NO_ROUTE';
+  reason: TradeExitReason;
   mint: string;
   holdMs: number;
   returnPct: number;
@@ -256,6 +267,21 @@ export type ExitNotificationData = Readonly<{
   pnlSol?: number;
   dailyPnlUsd: number;
   cumulativePnlUsd: number;
+  openCount: number;
+  maxConcurrent: number;
+  txSignature?: string | null;
+}>;
+
+export type PartialExitNotificationData = Readonly<{
+  mode: 'SHADOW' | 'LIVE';
+  mint: string;
+  soldPct: number;
+  triggerReturnPct: number;
+  lockedPnlUsd: number;
+  lockedPnlSol: number;
+  runnerFloorPct: number;
+  runnerTrailDropPct: number;
+  runnerTp2Pct: number;
   openCount: number;
   maxConcurrent: number;
   txSignature?: string | null;
@@ -313,12 +339,34 @@ export function formatEntryMessage(data: EntryNotificationData): string {
   ].join('\n');
 }
 
+export function formatPartialExitMessage(data: PartialExitNotificationData): string {
+  const gmgnToken = `https://gmgn.ai/sol/token/${encodeURIComponent(data.mint)}`;
+  const links = [`<a href="${escapeHtml(gmgnToken)}">GMGN Chart</a>`];
+  if (data.txSignature) {
+    const solscanTx = `https://solscan.io/tx/${encodeURIComponent(data.txSignature)}`;
+    links.push(`<a href="${escapeHtml(solscanTx)}">Tx</a>`);
+  }
+  const runnerPct = Math.max(0, 100 - data.soldPct);
+  const signedFloor = `${data.runnerFloorPct >= 0 ? '+' : ''}${Math.round(data.runnerFloorPct)}`;
+  const trail = Math.round(data.runnerTrailDropPct);
+  const tp2 = Math.round(data.runnerTp2Pct);
+  return [
+    `💰 <b>[${escapeHtml(data.mode)}] PARTIAL TP1 (${Math.round(data.soldPct)}% SOLD)</b>`,
+    `Mint: <code>${escapeHtml(data.mint)}</code>`,
+    `Locked PnL: <b>${escapeHtml(signedUsd(data.lockedPnlUsd))} (${escapeHtml(signedPct(data.triggerReturnPct))})</b> | <b>${escapeHtml(signedSol(data.lockedPnlSol))}</b>`,
+    `Runner ${runnerPct}%: <code>SL ${escapeHtml(signedFloor)}% | Trail -${trail}% | TP2 +${tp2}%</code>`,
+    `Slots: <b>${data.openCount}/${data.maxConcurrent}</b> · ${links.join(' · ')}`
+  ].join('\n');
+}
+
 export function formatExitMessage(data: ExitNotificationData): string {
   const isRug = data.reason === 'RUG_NO_ROUTE' || (data.reason === 'STOP' && data.returnPct <= -60);
-  const icon = data.reason === 'TARGET' ? '🎯'
-    : isRug ? '🚨'
-      : data.reason === 'STOP' ? '🛑'
-        : '⏱️';
+  const icon = data.reason === 'TARGET' || data.reason === 'RUNNER_TP' ? '🎯'
+    : data.reason === 'RUNNER_TRAIL' || data.reason === 'RUNNER_STOP' ? '💰'
+      : data.reason === 'RATCHET_STOP' ? '🛡️'
+        : isRug ? '🚨'
+          : data.reason === 'STOP' ? '🛑'
+            : '⏱️';
   const reasonLabel = data.reason === 'STOP' && data.returnPct <= -60 ? 'STOP / RUG' : data.reason;
   const gmgnToken = `https://gmgn.ai/sol/token/${encodeURIComponent(data.mint)}`;
   const links = [`<a href="${escapeHtml(gmgnToken)}">GMGN Chart</a>`];

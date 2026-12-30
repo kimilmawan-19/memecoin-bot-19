@@ -265,6 +265,13 @@ export class SolanaTxRpcClient implements WalletTxRpcPort {
       err: record.err ?? null
     };
   }
+
+  async getTokenSupplyAndLargest(mint: string): Promise<Readonly<{ supply: unknown; largest: unknown }>> {
+    if (!validSolanaAddress(mint)) throw new Error('Invalid mint address');
+    const supply = await this.call('getTokenSupply', [mint, { commitment: 'confirmed' }]);
+    const largest = await this.call('getTokenLargestAccounts', [mint, { commitment: 'confirmed' }]);
+    return { supply, largest };
+  }
 }
 
 export async function waitForSignatureConfirmation(

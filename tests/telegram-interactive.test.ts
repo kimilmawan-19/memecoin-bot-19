@@ -425,3 +425,57 @@ test('Telegram eval view, pause/resume controls, daily digest, and watchdog aler
   assert.equal(evaluateShadowMilestone(snap, [2], nowMs, [2, 25]), null);
 });
 
+test('Telegram renders V4 partial exit, RUNNER/Ratchet /pos bars, and exit icons cleanly', async () => {
+  const { formatPartialExitMessage } = await import('../src/notifications/telegram.ts');
+  const nowMs = Date.parse('2026-12-30T03:00:00.000Z');
+  const baseSnap = makeSnapshot(nowMs);
+  const runnerSnap: DashboardSnapshot = {
+    ...baseSnap,
+    shadowState: {
+      ...baseSnap.shadowState!,
+      openPositions: [
+        { ...baseSnap.shadowState!.openPositions[0], id: 'r1', partialExited: true, lastReturnPct: 75, peakReturnPct: 80 },
+        { ...baseSnap.shadowState!.openPositions[0], id: 'r2', slRatcheted: true, lastReturnPct: 10, peakReturnPct: 28 }
+      ]
+    },
+    shadowTrades: [
+      { ...baseSnap.shadowTrades[0], id: 'vt1', exitReason: 'RUNNER_TP', closedAt: new Date(nowMs - 1_000).toISOString() },
+      { ...baseSnap.shadowTrades[0], id: 'vt2', exitReason: 'RUNNER_TRAIL', closedAt: new Date(nowMs - 2_000).toISOString() },
+      { ...baseSnap.shadowTrades[0], id: 'vt3', exitReason: 'RATCHET_STOP', closedAt: new Date(nowMs - 3_000).toISOString() },
+      { ...baseSnap.shadowTrades[0], id: 'vt4', exitReason: 'TIME_STOP', closedAt: new Date(nowMs - 4_000).toISOString() }
+    ]
+  };
+  const posHtml = renderDashboardView('pos', runnerSnap, nowMs).html;
+  assert.match(posHtml, /\[RUNNER\]/);
+  assert.match(posHtml, /SL\+5 \/ Trail-20 \/ TP\+150/);
+  assert.match(posHtml, /SL-5 \(Ratchet\) \/ TP\+50/);
+
+  const tradesHtml = renderDashboardView('trades', runnerSnap, nowMs).html;
+  assert.match(tradesHtml, /🎯.*RUNNER_TP/);
+  assert.match(tradesHtml, /💰.*RUNNER_TRAIL/);
+  assert.match(tradesHtml, /🛡️.*RATCHET_STOP/);
+  assert.match(tradesHtml, /⏱️.*TIME_STOP/);
+
+  const partialMsg = formatPartialExitMessage({
+    mode: 'SHADOW',
+    mint: SAMPLE_MINT,
+    soldPct: 50,
+    triggerReturnPct: 50,
+    lockedPnlUsd: 0.75,
+    lockedPnlSol: 0.0125,
+    runnerFloorPct: 5,
+    runnerTrailDropPct: 20,
+    runnerTp2Pct: 150,
+    openCount: 1,
+    maxConcurrent: 3
+  });
+  assert.match(partialMsg, /PARTIAL TP1 \(50% SOLD\)/);
+  assert.match(partialMsg, /SL \+5% \| Trail -20% \| TP2 \+150%/);
+
+  assert.match(formatExitMessage({
+    mode: 'SHADOW', reason: 'RATCHET_STOP', mint: SAMPLE_MINT, holdMs: 60_000,
+    returnPct: -5, pnlUsd: -0.15, pnlSol: -0.0025, dailyPnlUsd: 0, cumulativePnlUsd: 0,
+    openCount: 0, maxConcurrent: 3
+  }), /🛡️.*RATCHET_STOP/);
+});
+

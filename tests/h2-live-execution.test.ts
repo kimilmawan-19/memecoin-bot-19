@@ -651,3 +651,188 @@ test('LiveTraderEngine enforces minSellsM5 gate before requesting BUY order', as
   assert.equal(engine.snapshot().stats.skipReasons.SELLS_M5_BELOW_MINIMUM, 1);
 });
 
+test('SolanaTxRpcClient.getTokenSupplyAndLargest feeds holder concentration safely', async () => {
+  const { computeHolderConcentration } = await import('../src/shadow/engine.ts');
+  const seenMethods: string[] = [];
+  const rpc = new SolanaTxRpcClient({
+    endpoint: 'https://mainnet.helius-rpc.com/',
+    apiKey: 'helius_test_key_abc123',
+    fetcher: async (input, init) => {
+      assert.equal(String(input).includes('api-key=helius_test_key_abc123'), true);
+      const body = JSON.parse(String(init?.body ?? '{}')) as { method: string; id: number };
+      seenMethods.push(body.method);
+      const result = body.method === 'getTokenSupply'
+        ? { value: { amount: '1000' } }
+        : { value: [{ amount: '350' }, { amount: '150' }, { amount: '100' }] };
+      return new Response(JSON.stringify({ jsonrpc: '2.0', id: body.id, result }), {
+        status: 200, headers: { 'content-type': 'application/json' }
+      });
+    }
+  });
+  const { supply, largest } = await rpc.getTokenSupplyAndLargest(SAMPLE_MINT);
+  assert.deepEqual(seenMethods, ['getTokenSupply', 'getTokenLargestAccounts']);
+  assert.deepEqual(computeHolderConcentration(supply, largest), {
+    top1HolderPct: 35,
+    top10ExclMaxPct: 25
+  });
+});
+
+test('LiveTraderEngine V4 enforces hygiene gates and executes Partial TP1 + Runner TP2 swaps', async () => {
+  const burner = generateBurnerKeypair();
+  const unsignedTx = makeUnsignedV0Tx([burner.signer.publicKeyBytes]);
+  let clockMs = Date.parse('2026-12-30T03:00:00.000Z');
+  let tokenBalance = 0n;
+  let quoteOutLamports = '30000000'; // +50% on 20_000_000
+  let snapLiq = 120_000;
+  let snapTelemetry = { buysM5: 28, sellsM5: 14, sellersM5: 9 };
+  const sellAmounts: string[] = [];
+  const alerts: string[] = [];
+  const trades: ClosedLiveTrade[] = [];
+  let execStep = 0;
+
+  const engine = new LiveTraderEngine({
+    config: {
+      ...DEFAULT_LIVE_CONFIG,
+      positionUsd: 3,
+      minLiquidityUsd: 25_000,
+      maxLiquidityUsd: 100_000,
+      minSellsM5: 10,
+      minSellersM5: 5,
+      maxBuySellRatio: 3,
+      ratchetActivateFraction: 0.25,
+      ratchetFloorFraction: -0.05,
+      partialExitFraction: 0.50,
+      runnerStopFloorFraction: 0.05,
+      runnerTrailActivateFraction: 0.60,
+      runnerTrailDropFraction: 0.20,
+      runnerTakeProfitFraction: 1.50,
+      stagnationHoldMs: 30 * 60_000
+    },
+    signer: burner.signer,
+    now: () => clockMs,
+    sleep: async () => {},
+    authorities: {
+      async fetchMintAuthorities(mints) {
+        return new Map(mints.map((m) => [m, { mintAuthorityRevoked: true, freezeAuthorityRevoked: true }]));
+      }
+    },
+    liquidity: {
+      async fetchPoolLiquidityUsd() { return snapLiq; },
+      async fetchPoolEntrySnapshot() { return { liquidityUsd: snapLiq, telemetry: snapTelemetry }; }
+    },
+    quoteClient: {
+      async solPriceUsd() { return 150; },
+      async quoteOrder(params) {
+        return {
+          status: 'ok',
+          quote: {
+            inputMint: params.inputMint, outputMint: WSOL_MINT,
+            inAmountRaw: params.amountRaw, outAmountRaw: quoteOutLamports,
+            inUsdValue: 3, outUsdValue: 3, priceImpactBps: 25, feeBps: 50, router: 'metis'
+          }
+        };
+      }
+    },
+    executor: {
+      async requestOrder(params) {
+        if (params.outputMint === WSOL_MINT) sellAmounts.push(params.amountRaw);
+        return {
+          status: 'ok',
+          order: {
+            requestId: `req-v4-${execStep}`,
+            inputMint: params.inputMint, outputMint: params.outputMint,
+            inAmountRaw: params.amountRaw,
+            outAmountRaw: params.inputMint === WSOL_MINT ? '1000000' : (execStep === 1 ? '15000000' : '25000000'),
+            otherAmountThresholdRaw: null, priceImpactBps: 20, feeBps: 50, feeMint: null,
+            router: 'metis', transactionBase64: unsignedTx, lastValidBlockHeight: '100',
+            gasless: false, signatureFeeLamports: 5000, prioritizationFeeLamports: 0,
+            rentFeeLamports: 0, signatureFeePayer: burner.signer.publicKey
+          }
+        };
+      },
+      async executeOrder() {
+        execStep++;
+        if (execStep === 1) {
+          tokenBalance = 1_000_000n;
+          return {
+            status: 'CONFIRMED', signature: SAMPLE_SIG, slot: '100',
+            totalInputAmountRaw: '20000000', totalOutputAmountRaw: '1000000',
+            inputAmountResultRaw: '20000000', outputAmountResultRaw: '1000000'
+          };
+        }
+        if (execStep === 2) {
+          tokenBalance = 500_000n;
+          return {
+            status: 'CONFIRMED', signature: '6'.repeat(88), slot: '102',
+            totalInputAmountRaw: '500000', totalOutputAmountRaw: '15000000',
+            inputAmountResultRaw: '500000', outputAmountResultRaw: '15000000'
+          };
+        }
+        tokenBalance = 0n;
+        return {
+          status: 'CONFIRMED', signature: '7'.repeat(88), slot: '104',
+          totalInputAmountRaw: '500000', totalOutputAmountRaw: '25000000',
+          inputAmountResultRaw: '500000', outputAmountResultRaw: '25000000'
+        };
+      }
+    },
+    rpc: {
+      async getBalanceLamports() { return 200_000_000n; },
+      async getTokenBalanceRaw() { return tokenBalance; },
+      async getLatestBlockhash() { return { blockhash: encodeBase58(new Uint8Array(32).fill(1)), lastValidBlockHeight: 100 }; },
+      async simulateTransaction() { return { ok: true, err: null, unitsConsumed: 5000 }; },
+      async sendTransaction() { return SAMPLE_SIG; },
+      async getSignatureStatus() { return { found: true, confirmationStatus: 'confirmed', err: null }; }
+    },
+    notifier: { enabled: true, async sendHtml(html) { alerts.push(html); } },
+    persistence: { async saveState() {}, async appendTrade(trade) { trades.push(trade); } }
+  }, initialLiveState(clockMs));
+
+  const emit = (mint: string, sigChar: string) => JSON.stringify({
+    v: 1, kind: 'PUMPSWAP_MIGRATED', sourceId: 'pumpfun', mint, pool: SAMPLE_POOL, slot: 1,
+    occurredAt: new Date(clockMs).toISOString(), evidenceId: `solana:${sigChar.repeat(88)}:outer-1`,
+    loggedAt: new Date(clockMs).toISOString()
+  });
+
+  // Blocked by maxLiquidityUsd and maxBuySellRatio
+  await engine.ingestJournalChunk([emit('EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v', '1')], 100);
+  clockMs += 60_000;
+  assert.equal(await engine.processPendingEntries(), 0);
+  assert.equal(engine.snapshot().stats.skipReasons.LIQUIDITY_ABOVE_MAXIMUM, 1);
+
+  snapLiq = 32_000;
+  snapTelemetry = { buysM5: 45, sellsM5: 15, sellersM5: 8 };
+  await engine.ingestJournalChunk([emit('Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB', '2')], 200);
+  clockMs += 60_000;
+  assert.equal(await engine.processPendingEntries(), 0);
+  assert.equal(engine.snapshot().stats.skipReasons.BUY_SELL_RATIO_TOO_HIGH, 1);
+
+  // Valid organic pool enters cleanly
+  snapTelemetry = { buysM5: 28, sellsM5: 14, sellersM5: 9 };
+  await engine.ingestJournalChunk([emit(SAMPLE_MINT, '3')], 300);
+  clockMs += 60_000;
+  assert.equal(await engine.processPendingEntries(), 1);
+
+  // Partial TP1 at +50% sells 500,000 tokens
+  quoteOutLamports = '30000000';
+  clockMs += 60_000;
+  assert.equal(await engine.pollOpenPositions(), 0);
+  assert.deepEqual(sellAmounts, ['500000']);
+  assert.equal(engine.snapshot().openPositions[0].partialExited, true);
+  assert.equal(alerts.some((a) => a.includes('PARTIAL TP1 (50% SOLD)')), true);
+
+  // Runner TP2 at +150% sells remaining 500,000 tokens
+  quoteOutLamports = '25000000'; // +150% on 10_000_000 remaining cost
+  clockMs += 60_000;
+  assert.equal(await engine.pollOpenPositions(), 1);
+  assert.deepEqual(sellAmounts, ['500000', '500000']);
+  assert.equal(trades.length, 1);
+  assert.equal(trades[0].exitReason, 'RUNNER_TP');
+  assert.equal(trades[0].exitSolLamports, '40000000');
+  assert.equal(trades[0].returnPct, 100);
+  assert.equal(trades[0].partialExited, true);
+  assert.equal(trades[0].partialRealizedSolLamports, '15000000');
+  assert.equal(trades[0].partialExitTxSignature, '6'.repeat(88));
+  assert.equal(trades[0].exitTxSignature, '7'.repeat(88));
+});
+

@@ -281,32 +281,40 @@ export function renderDashboardView(
     const shPos = snapshot.shadowState?.openPositions ?? [];
     const lvPos = snapshot.liveState?.openPositions ?? [];
 
+    const formatOpenPos = (p: {
+      mint: string;
+      entryUsd: number;
+      lastReturnPct: number;
+      peakReturnPct: number;
+      openedAtMs: number;
+      deadlineMs: number;
+      partialExited?: boolean;
+      slRatcheted?: boolean;
+    }): string[] => {
+      const holdMs = Math.max(0, nowMs - p.openedAtMs);
+      const remMs = Math.max(0, p.deadlineMs - nowMs);
+      const gmgn = `https://gmgn.ai/sol/token/${encodeURIComponent(p.mint)}`;
+      const badge = p.partialExited === true ? ' <code>[RUNNER]</code>' : '';
+      const barLine = p.partialExited === true
+        ? `  <code>${renderProgressBar(p.lastReturnPct, 5, 150)}</code> SL+5 / Trail-20 / TP+150`
+        : p.slRatcheted === true
+          ? `  <code>${renderProgressBar(p.lastReturnPct, -5, 50)}</code> SL-5 (Ratchet) / TP+50`
+          : `  <code>${renderProgressBar(p.lastReturnPct)}</code> SL-35 / TP+50`;
+      return [
+        `• <a href="${escapeHtml(gmgn)}"><code>${escapeHtml(shortMint(p.mint))}</code></a> <b>$${p.entryUsd.toFixed(2)}</b> | <b>${escapeHtml(signedPct(p.lastReturnPct))}</b>${badge}`,
+        barLine,
+        `  Peak ${escapeHtml(signedPct(p.peakReturnPct))} | Hold ${escapeHtml(formatDuration(holdMs))} (sisa ${escapeHtml(formatDuration(remMs))})`
+      ];
+    };
+
     if (lvPos.length > 0) {
       lines.push('', '🟢 <b>LIVE</b>');
-      for (const p of lvPos) {
-        const holdMs = Math.max(0, nowMs - p.openedAtMs);
-        const remMs = Math.max(0, p.deadlineMs - nowMs);
-        const gmgn = `https://gmgn.ai/sol/token/${encodeURIComponent(p.mint)}`;
-        lines.push(
-          `• <a href="${escapeHtml(gmgn)}"><code>${escapeHtml(shortMint(p.mint))}</code></a> <b>$${p.entryUsd.toFixed(2)}</b> | <b>${escapeHtml(signedPct(p.lastReturnPct))}</b>`,
-          `  <code>${renderProgressBar(p.lastReturnPct)}</code> SL-35 / TP+50`,
-          `  Peak ${escapeHtml(signedPct(p.peakReturnPct))} | Hold ${escapeHtml(formatDuration(holdMs))} (sisa ${escapeHtml(formatDuration(remMs))})`
-        );
-      }
+      for (const p of lvPos) lines.push(...formatOpenPos(p));
     }
 
     if (shPos.length > 0) {
       lines.push('', '🧪 <b>SHADOW</b>');
-      for (const p of shPos) {
-        const holdMs = Math.max(0, nowMs - p.openedAtMs);
-        const remMs = Math.max(0, p.deadlineMs - nowMs);
-        const gmgn = `https://gmgn.ai/sol/token/${encodeURIComponent(p.mint)}`;
-        lines.push(
-          `• <a href="${escapeHtml(gmgn)}"><code>${escapeHtml(shortMint(p.mint))}</code></a> <b>$${p.entryUsd.toFixed(2)}</b> | <b>${escapeHtml(signedPct(p.lastReturnPct))}</b>`,
-          `  <code>${renderProgressBar(p.lastReturnPct)}</code> SL-35 / TP+50`,
-          `  Peak ${escapeHtml(signedPct(p.peakReturnPct))} | Hold ${escapeHtml(formatDuration(holdMs))} (sisa ${escapeHtml(formatDuration(remMs))})`
-        );
-      }
+      for (const p of shPos) lines.push(...formatOpenPos(p));
     }
 
     if (lvPos.length === 0 && shPos.length === 0) {
@@ -417,9 +425,11 @@ export function renderDashboardView(
     } else {
       lines.push('');
       for (const t of combined) {
-        const icon = t.exitReason === 'TARGET' ? '🎯'
-          : t.exitReason === 'STOP' || t.exitReason === 'RUG_NO_ROUTE' ? '🛑'
-            : '⏱️';
+        const icon = t.exitReason === 'TARGET' || t.exitReason === 'RUNNER_TP' ? '🎯'
+          : t.exitReason === 'RUNNER_TRAIL' || t.exitReason === 'RUNNER_STOP' ? '💰'
+            : t.exitReason === 'RATCHET_STOP' ? '🛡️'
+              : t.exitReason === 'STOP' || t.exitReason === 'RUG_NO_ROUTE' ? '🛑'
+                : '⏱️';
         const tag = t.mode === 'LIVE' ? 'LIVE' : 'SHD';
         const gmgn = `https://gmgn.ai/sol/token/${encodeURIComponent(t.mint)}`;
         const txPart = 'exitTxSignature' in t && t.exitTxSignature
@@ -574,7 +584,7 @@ export function evaluateWatchdogAlerts(
   };
 }
 
-export const SHADOW_MILESTONES: readonly number[] = Object.freeze([25, 35, 50, 70, 100]);
+export const SHADOW_MILESTONES: readonly number[] = Object.freeze([25, 35, 50, 70, 90, 115]);
 
 export function evaluateShadowMilestone(
   snapshot: DashboardSnapshot,

@@ -6,7 +6,8 @@ import type { JupiterQuotePort } from '../providers/jupiter/swap-v2.ts';
 import { USDC_MINT, WSOL_MINT } from '../providers/jupiter/swap-v2.ts';
 import {
   buildEntryKeyboard, buildExitKeyboard, formatAlertMessage, formatEntryMessage,
-  formatExitMessage, type NotificationPort, type SendMessageOptions
+  formatExitMessage, formatPartialExitMessage, type NotificationPort, type SendMessageOptions,
+  type TradeExitReason
 } from '../notifications/telegram.ts';
 
 export type MintAuthorityState = Readonly<{
@@ -112,7 +113,10 @@ export interface LiquidityLookupPort {
 
 export type ShadowConfig = Readonly<{
   minLiquidityUsd: number;
+  maxLiquidityUsd: number;
   minSellsM5: number;
+  minSellersM5: number;
+  maxBuySellRatio: number;
   entryDelayMs: number;
   maxEntryAgeMs: number;
   liquidityRetryDelayMs: number;
@@ -122,6 +126,16 @@ export type ShadowConfig = Readonly<{
   maxEntryImpactBps: number;
   stopLossFraction: number;
   takeProfitFraction: number;
+  ratchetActivateFraction: number;
+  ratchetFloorFraction: number;
+  partialExitFraction: number;
+  runnerStopFloorFraction: number;
+  runnerTrailActivateFraction: number;
+  runnerTrailDropFraction: number;
+  runnerTakeProfitFraction: number;
+  stagnationHoldMs: number;
+  stagnationMaxPeakFraction: number;
+  stagnationMaxReturnFraction: number;
   maxHoldMs: number;
   maxConcurrent: number;
   maxDailyLossUsd: number;
@@ -132,7 +146,10 @@ export type ShadowConfig = Readonly<{
 
 export const DEFAULT_SHADOW_CONFIG: ShadowConfig = Object.freeze({
   minLiquidityUsd: 20_000,
+  maxLiquidityUsd: 0,
   minSellsM5: 0,
+  minSellersM5: 0,
+  maxBuySellRatio: 0,
   entryDelayMs: 60_000,
   maxEntryAgeMs: 10 * 60_000,
   liquidityRetryDelayMs: 60_000,
@@ -142,6 +159,16 @@ export const DEFAULT_SHADOW_CONFIG: ShadowConfig = Object.freeze({
   maxEntryImpactBps: 500,
   stopLossFraction: 0.35,
   takeProfitFraction: 0.50,
+  ratchetActivateFraction: 0,
+  ratchetFloorFraction: -0.05,
+  partialExitFraction: 0,
+  runnerStopFloorFraction: 0.05,
+  runnerTrailActivateFraction: 0.60,
+  runnerTrailDropFraction: 0.20,
+  runnerTakeProfitFraction: 1.50,
+  stagnationHoldMs: 0,
+  stagnationMaxPeakFraction: 0.08,
+  stagnationMaxReturnFraction: 0.05,
   maxHoldMs: 3 * 3_600_000,
   maxConcurrent: 3,
   maxDailyLossUsd: 10,
@@ -186,9 +213,14 @@ export type OpenShadowPosition = Readonly<{
   lastCheckedAtMs: number;
   consecutiveNoRoute: number;
   entryTelemetry?: EntryTelemetry;
+  slRatcheted?: boolean;
+  partialExited?: boolean;
+  remainingTokensRaw?: string;
+  remainingEntrySolLamports?: string;
+  realizedSolLamports?: string;
 }>;
 
-export type ShadowExitReason = 'TARGET' | 'STOP' | 'MAX_HOLD' | 'RUG_NO_ROUTE';
+export type ShadowExitReason = TradeExitReason;
 
 export type ClosedShadowTrade = Readonly<{
   v: 1;
@@ -213,6 +245,8 @@ export type ClosedShadowTrade = Readonly<{
   exitImpactBps: number | null;
   entryTelemetry?: EntryTelemetry;
   pathTelemetry?: PathTelemetry;
+  partialExited?: boolean;
+  partialRealizedSolLamports?: string;
 }>;
 
 export type ShadowStats = Readonly<{
@@ -614,6 +648,10 @@ export class ShadowTraderEngine {
         this.recordSkip('LIQUIDITY_BELOW_MINIMUM');
         continue;
       }
+      if (this.deps.config.maxLiquidityUsd > 0 && liquidityUsd > this.deps.config.maxLiquidityUsd) {
+        this.recordSkip('LIQUIDITY_ABOVE_MAXIMUM');
+        continue;
+      }
       if (this.deps.config.minSellsM5 > 0) {
         const sellsM5 = poolTelemetry.sellsM5 ?? null;
         if (sellsM5 === null) {
@@ -630,6 +668,45 @@ export class ShadowTraderEngine {
         }
         if (sellsM5 < this.deps.config.minSellsM5) {
           this.recordSkip('SELLS_M5_BELOW_MINIMUM');
+          continue;
+        }
+      }
+      if (this.deps.config.minSellersM5 > 0) {
+        const sellersM5 = poolTelemetry.sellersM5 ?? null;
+        if (sellersM5 === null) {
+          if (candidate.liquidityRetries < this.deps.config.maxLiquidityRetries) {
+            this.pending.push({
+              ...candidate,
+              liquidityRetries: candidate.liquidityRetries + 1,
+              evaluateAtMs: this.now() + this.deps.config.liquidityRetryDelayMs
+            });
+            continue;
+          }
+          this.recordSkip('SELLERS_M5_UNAVAILABLE');
+          continue;
+        }
+        if (sellersM5 < this.deps.config.minSellersM5) {
+          this.recordSkip('SELLERS_M5_BELOW_MINIMUM');
+          continue;
+        }
+      }
+      if (this.deps.config.maxBuySellRatio > 0) {
+        const buysM5 = poolTelemetry.buysM5 ?? null;
+        const sellsM5 = poolTelemetry.sellsM5 ?? null;
+        if (buysM5 === null || sellsM5 === null) {
+          if (candidate.liquidityRetries < this.deps.config.maxLiquidityRetries) {
+            this.pending.push({
+              ...candidate,
+              liquidityRetries: candidate.liquidityRetries + 1,
+              evaluateAtMs: this.now() + this.deps.config.liquidityRetryDelayMs
+            });
+            continue;
+          }
+          this.recordSkip('BUY_SELL_RATIO_UNAVAILABLE');
+          continue;
+        }
+        if (sellsM5 <= 0 || buysM5 / sellsM5 >= this.deps.config.maxBuySellRatio) {
+          this.recordSkip('BUY_SELL_RATIO_TOO_HIGH');
           continue;
         }
       }
@@ -789,14 +866,16 @@ export class ShadowTraderEngine {
     const remaining: OpenShadowPosition[] = [];
     let closedCount = 0;
 
+    const cfg = this.deps.config;
     for (const pos of this.openPositions) {
+      const activeTokensRaw = pos.remainingTokensRaw ?? pos.entryTokensRaw;
       let outcome;
       try {
         outcome = await this.deps.jupiter.quoteOrder({
           inputMint: pos.mint,
           outputMint: WSOL_MINT,
-          amountRaw: pos.entryTokensRaw,
-          slippageBps: this.deps.config.slippageBps
+          amountRaw: activeTokensRaw,
+          slippageBps: cfg.slippageBps
         });
       } catch {
         // Transient network hiccup keeps the position open for the next 4s poll.
@@ -809,7 +888,7 @@ export class ShadowTraderEngine {
 
       if (outcome.status === 'no_route') {
         const misses = pos.consecutiveNoRoute + 1;
-        if (misses >= this.deps.config.rugNoRouteConfirmPolls) {
+        if (misses >= cfg.rugNoRouteConfirmPolls) {
           closedCount++;
           await this.closePosition(pos, 'RUG_NO_ROUTE', '0', null, checkMs, remaining.length);
           continue;
@@ -819,8 +898,8 @@ export class ShadowTraderEngine {
       }
 
       const outLamports = Number(outcome.quote.outAmountRaw);
-      const inLamports = Number(pos.entrySolLamports);
-      const netFraction = (outLamports - inLamports) / inLamports;
+      const remInLamports = Number(pos.remainingEntrySolLamports ?? pos.entrySolLamports);
+      const netFraction = remInLamports > 0 ? (outLamports - remInLamports) / remInLamports : -1;
       const returnPct = netFraction * 100;
       const holdMs = Math.max(0, checkMs - pos.openedAtMs);
       const peakReturnPct = Math.max(pos.peakReturnPct, returnPct);
@@ -833,6 +912,9 @@ export class ShadowTraderEngine {
       const returnAt15mPct = pos.returnAt15mPct !== undefined
         ? pos.returnAt15mPct
         : (holdMs >= 15 * 60_000 ? +returnPct.toFixed(4) : undefined);
+      const nowRatcheted = pos.partialExited === true ||
+        pos.slRatcheted === true ||
+        (cfg.ratchetActivateFraction > 0 && (peakReturnPct / 100) >= cfg.ratchetActivateFraction);
       const updatedPos: OpenShadowPosition = {
         ...pos,
         peakReturnPct,
@@ -841,17 +923,112 @@ export class ShadowTraderEngine {
         troughAtMs,
         ...(returnAt5mPct !== undefined ? { returnAt5mPct } : {}),
         ...(returnAt15mPct !== undefined ? { returnAt15mPct } : {}),
+        ...(nowRatcheted ? { slRatcheted: true } : {}),
         lastReturnPct: returnPct,
         lastCheckedAtMs: checkMs
       };
 
       let exitReason: ShadowExitReason | null = null;
-      if (netFraction <= -this.deps.config.stopLossFraction) {
-        exitReason = 'STOP';
-      } else if (netFraction >= this.deps.config.takeProfitFraction) {
-        exitReason = 'TARGET';
-      } else if (checkMs >= pos.deadlineMs) {
-        exitReason = 'MAX_HOLD';
+      if (pos.partialExited === true) {
+        const peakMult = 1 + peakReturnPct / 100;
+        const currMult = 1 + returnPct / 100;
+        const dropFromPeak = peakMult > 0 ? (peakMult - currMult) / peakMult : 0;
+        if (cfg.runnerTakeProfitFraction > 0 && netFraction >= cfg.runnerTakeProfitFraction) {
+          exitReason = 'RUNNER_TP';
+        } else if (netFraction <= cfg.runnerStopFloorFraction) {
+          exitReason = 'RUNNER_STOP';
+        } else if (
+          cfg.runnerTrailActivateFraction > 0 &&
+          cfg.runnerTrailDropFraction > 0 &&
+          (peakReturnPct / 100) >= cfg.runnerTrailActivateFraction &&
+          dropFromPeak >= cfg.runnerTrailDropFraction
+        ) {
+          exitReason = 'RUNNER_TRAIL';
+        } else if (checkMs >= pos.deadlineMs) {
+          exitReason = 'MAX_HOLD';
+        }
+      } else {
+        if (netFraction <= -cfg.stopLossFraction) {
+          exitReason = 'STOP';
+        } else if (nowRatcheted && netFraction <= cfg.ratchetFloorFraction) {
+          exitReason = 'RATCHET_STOP';
+        } else if (netFraction >= cfg.takeProfitFraction) {
+          if (cfg.partialExitFraction > 0 && cfg.partialExitFraction < 1) {
+            const totalTokens = BigInt(activeTokensRaw);
+            const bps = BigInt(Math.round(cfg.partialExitFraction * 10_000));
+            const soldTokens = (totalTokens * bps) / 10_000n;
+            const leftTokens = totalTokens - soldTokens;
+            const totalCost = BigInt(pos.remainingEntrySolLamports ?? pos.entrySolLamports);
+            const soldCost = totalTokens > 0n ? (totalCost * soldTokens) / totalTokens : 0n;
+            const leftCost = totalCost - soldCost;
+            const partialOut = totalTokens > 0n ? (BigInt(outcome.quote.outAmountRaw) * soldTokens) / totalTokens : 0n;
+            if (soldTokens > 0n && leftTokens > 0n && leftCost > 0n) {
+              const nextRealized = (BigInt(pos.realizedSolLamports ?? '0') + partialOut).toString();
+              const lockedPnlSol = Number(partialOut - soldCost) / 1_000_000_000;
+              const lockedPnlUsd = lockedPnlSol * pos.entrySolPriceUsd;
+              const soldPct = Math.round(cfg.partialExitFraction * 100);
+              const runnerPos: OpenShadowPosition = {
+                ...updatedPos,
+                slRatcheted: true,
+                partialExited: true,
+                remainingTokensRaw: leftTokens.toString(),
+                remainingEntrySolLamports: leftCost.toString(),
+                realizedSolLamports: nextRealized,
+                consecutiveNoRoute: 0
+              };
+              remaining.push(runnerPos);
+              await this.deps.persistence.onEvent?.({
+                mode: 'shadow-partial-exit',
+                id: pos.id,
+                mint: pos.mint,
+                soldPct,
+                returnPct: +returnPct.toFixed(2),
+                lockedPnlUsd: +lockedPnlUsd.toFixed(2),
+                lockedPnlSol: +lockedPnlSol.toFixed(6),
+                remainingTokensRaw: leftTokens.toString()
+              });
+              const openCountNow = Math.max(remaining.length, this.openPositions.length - closedCount);
+              await this.notifySafe(formatPartialExitMessage({
+                mode: 'SHADOW',
+                mint: pos.mint,
+                soldPct,
+                triggerReturnPct: returnPct,
+                lockedPnlUsd,
+                lockedPnlSol,
+                runnerFloorPct: cfg.runnerStopFloorFraction * 100,
+                runnerTrailDropPct: cfg.runnerTrailDropFraction * 100,
+                runnerTp2Pct: cfg.runnerTakeProfitFraction * 100,
+                openCount: openCountNow,
+                maxConcurrent: cfg.maxConcurrent
+              }), {
+                replyMarkup: buildExitKeyboard({
+                  mode: 'SHADOW',
+                  reason: 'TARGET',
+                  mint: pos.mint,
+                  holdMs,
+                  returnPct,
+                  pnlUsd: lockedPnlUsd,
+                  pnlSol: lockedPnlSol,
+                  dailyPnlUsd: this.stats.dailyPnlUsd,
+                  cumulativePnlUsd: this.stats.cumulativePnlUsd,
+                  openCount: openCountNow,
+                  maxConcurrent: cfg.maxConcurrent
+                })
+              });
+              continue;
+            }
+          }
+          exitReason = 'TARGET';
+        } else if (checkMs >= pos.deadlineMs) {
+          exitReason = 'MAX_HOLD';
+        } else if (
+          cfg.stagnationHoldMs > 0 &&
+          holdMs >= cfg.stagnationHoldMs &&
+          (peakReturnPct / 100) < cfg.stagnationMaxPeakFraction &&
+          netFraction < cfg.stagnationMaxReturnFraction
+        ) {
+          exitReason = 'TIME_STOP';
+        }
       }
 
       if (exitReason !== null) {
@@ -885,8 +1062,10 @@ export class ShadowTraderEngine {
     closedAtMs: number,
     remainingOpenGuess: number
   ): Promise<void> {
+    const bankedLamports = BigInt(pos.realizedSolLamports ?? '0');
+    const totalExitSolLamports = (bankedLamports + BigInt(exitSolLamports)).toString();
     const inLamports = Number(pos.entrySolLamports);
-    const outLamports = Number(exitSolLamports);
+    const outLamports = Number(totalExitSolLamports);
     const netFraction = inLamports > 0 ? (outLamports - inLamports) / inLamports : -1;
     const returnPct = netFraction * 100;
     const pnlUsd = pos.entryUsd * netFraction;
@@ -928,7 +1107,7 @@ export class ShadowTraderEngine {
       exitReason: reason,
       entryLiquidityUsd: pos.entryLiquidityUsd,
       entrySolLamports: pos.entrySolLamports,
-      exitSolLamports,
+      exitSolLamports: totalExitSolLamports,
       entryUsd: +pos.entryUsd.toFixed(4),
       pnlUsd: +pnlUsd.toFixed(4),
       returnPct: +returnPct.toFixed(4),
@@ -937,7 +1116,11 @@ export class ShadowTraderEngine {
       entryImpactBps: pos.entryImpactBps,
       exitImpactBps,
       ...(pos.entryTelemetry ? { entryTelemetry: pos.entryTelemetry } : {}),
-      pathTelemetry
+      pathTelemetry,
+      ...(pos.partialExited ? {
+        partialExited: true,
+        partialRealizedSolLamports: bankedLamports.toString()
+      } : {})
     };
 
     const pnlSol = inLamports > 0 ? (outLamports - inLamports) / 1_000_000_000 : -pos.entrySol;

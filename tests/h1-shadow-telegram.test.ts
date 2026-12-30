@@ -692,3 +692,203 @@ test('Shadow observe-only telemetry parses buyers/sellers/age/quote, holder conc
     returnAt15mPct: null
   });
 });
+
+test('ShadowTraderEngine V4 enforces entry hygiene gates and executes ratchet, time-stop, and partial exit runners', async () => {
+  let clockMs = Date.parse('2026-12-30T03:00:00.000Z');
+  const closedTrades: ClosedShadowTrade[] = [];
+  const notifications: string[] = [];
+  const events: Array<Record<string, unknown>> = [];
+  let snapLiq = 120_000;
+  let snapTelemetry: Record<string, unknown> = { buysM5: 28, sellsM5: 14, sellersM5: 9 };
+  let sellOutLamports = '50000000';
+  let noRouteMode = false;
+
+  const engine = new ShadowTraderEngine({
+    config: {
+      ...DEFAULT_SHADOW_CONFIG,
+      minLiquidityUsd: 25_000,
+      maxLiquidityUsd: 100_000,
+      minSellsM5: 10,
+      minSellersM5: 5,
+      maxBuySellRatio: 3,
+      maxLiquidityRetries: 1,
+      ratchetActivateFraction: 0.25,
+      ratchetFloorFraction: -0.05,
+      partialExitFraction: 0.50,
+      runnerStopFloorFraction: 0.05,
+      runnerTrailActivateFraction: 0.60,
+      runnerTrailDropFraction: 0.20,
+      runnerTakeProfitFraction: 1.50,
+      stagnationHoldMs: 30 * 60_000,
+      stagnationMaxPeakFraction: 0.08,
+      stagnationMaxReturnFraction: 0.05,
+      maxConcurrent: 5,
+      maxDailyLossUsd: 50,
+      maxCumulativeLossUsd: 50
+    },
+    now: () => clockMs,
+    authorities: {
+      async fetchMintAuthorities(mints) {
+        return new Map(mints.map((m) => [m, { mintAuthorityRevoked: true, freezeAuthorityRevoked: true }]));
+      }
+    },
+    liquidity: {
+      async fetchPoolLiquidityUsd() { return snapLiq; },
+      async fetchPoolEntrySnapshot() {
+        return { liquidityUsd: snapLiq, telemetry: snapTelemetry };
+      }
+    },
+    jupiter: {
+      async solPriceUsd() { return 60; },
+      async quoteOrder(params) {
+        if (params.inputMint === WSOL_MINT) {
+          return {
+            status: 'ok',
+            quote: {
+              inputMint: WSOL_MINT, outputMint: params.outputMint,
+              inAmountRaw: '50000000', outAmountRaw: '1000000',
+              inUsdValue: 3, outUsdValue: 2.98, priceImpactBps: 30, feeBps: 50, router: 'metis'
+            }
+          };
+        }
+        if (noRouteMode) return { status: 'no_route', reason: 'no_route' };
+        return {
+          status: 'ok',
+          quote: {
+            inputMint: params.inputMint, outputMint: WSOL_MINT,
+            inAmountRaw: params.amountRaw, outAmountRaw: sellOutLamports,
+            inUsdValue: 3, outUsdValue: 3, priceImpactBps: 25, feeBps: 50, router: 'metis'
+          }
+        };
+      }
+    },
+    notifier: {
+      enabled: true,
+      async sendHtml(html) { notifications.push(html); }
+    },
+    persistence: {
+      async saveState() {},
+      async appendTrade(trade) { closedTrades.push(trade); },
+      onEvent(event) { events.push(event); }
+    }
+  }, initialShadowState(clockMs));
+
+  const emit = (mint: string, sigChar: string) => JSON.stringify({
+    v: 1, kind: 'PUMPSWAP_MIGRATED', sourceId: 'pumpfun', mint, pool: SAMPLE_POOL, slot: 1,
+    occurredAt: new Date(clockMs).toISOString(), evidenceId: `solana:${sigChar.repeat(88)}:outer-1`,
+    loggedAt: new Date(clockMs).toISOString()
+  });
+
+  // Paket 2 rejections
+  snapLiq = 120_000;
+  await engine.ingestJournalChunk([emit('EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v', '1')], 100);
+  clockMs += 60_000;
+  assert.equal(await engine.processPendingEntries(), 0);
+  assert.equal(engine.snapshot().stats.skipReasons.LIQUIDITY_ABOVE_MAXIMUM, 1);
+
+  snapLiq = 32_000;
+  snapTelemetry = { buysM5: 28, sellsM5: 14 }; // sellersM5 missing -> retry once, then unavailable
+  await engine.ingestJournalChunk([emit('Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB', '2')], 200);
+  clockMs += 60_000;
+  assert.equal(await engine.processPendingEntries(), 0);
+  clockMs += 60_000;
+  assert.equal(await engine.processPendingEntries(), 0);
+  assert.equal(engine.snapshot().stats.skipReasons.SELLERS_M5_UNAVAILABLE, 1);
+
+  snapTelemetry = { buysM5: 28, sellsM5: 14, sellersM5: 4 };
+  await engine.ingestJournalChunk([emit('4k3Dyjzvzp8eMZWUXbBCjEvwSkkk59S5iCNLY3QrkX6R', '3')], 300);
+  clockMs += 60_000;
+  assert.equal(await engine.processPendingEntries(), 0);
+  assert.equal(engine.snapshot().stats.skipReasons.SELLERS_M5_BELOW_MINIMUM, 1);
+
+  snapTelemetry = { buysM5: 45, sellsM5: 15, sellersM5: 8 }; // B/S = 3.0 >= 3
+  await engine.ingestJournalChunk([emit('DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263', '4')], 400);
+  clockMs += 60_000;
+  assert.equal(await engine.processPendingEntries(), 0);
+  assert.equal(engine.snapshot().stats.skipReasons.BUY_SELL_RATIO_TOO_HIGH, 1);
+
+  // Valid organic pool settings for all 5 Paket 1 trades
+  snapLiq = 32_000;
+  snapTelemetry = { buysM5: 28, sellsM5: 14, sellersM5: 9 };
+
+  // Trade 1: Breakeven Ratchet (+27% -> -6% => RATCHET_STOP)
+  await engine.ingestJournalChunk([emit(SAMPLE_MINT, 'a')], 500);
+  clockMs += 60_000;
+  assert.equal(await engine.processPendingEntries(), 1);
+  sellOutLamports = '63500000'; // +27%
+  clockMs += 4_000;
+  assert.equal(await engine.pollOpenPositions(), 0);
+  assert.equal(engine.snapshot().openPositions[0].slRatcheted, true);
+  sellOutLamports = '47000000'; // -6%
+  clockMs += 4_000;
+  assert.equal(await engine.pollOpenPositions(), 1);
+  assert.equal(closedTrades[0].exitReason, 'RATCHET_STOP');
+  assert.equal(closedTrades[0].returnPct, -6);
+
+  // Trade 2: Stagnation Time-Stop (peak +4%, hold 31m at +2% => TIME_STOP)
+  await engine.ingestJournalChunk([emit(SAMPLE_MINT_2, 'b')], 600);
+  clockMs += 60_000;
+  assert.equal(await engine.processPendingEntries(), 1);
+  sellOutLamports = '52000000'; // +4%
+  clockMs += 10 * 60_000;
+  assert.equal(await engine.pollOpenPositions(), 0);
+  sellOutLamports = '51000000'; // +2%
+  clockMs += 21 * 60_000;
+  assert.equal(await engine.pollOpenPositions(), 1);
+  assert.equal(closedTrades[1].exitReason, 'TIME_STOP');
+
+  // Trade 3: Partial Exit + Runner TP2 (+50% sell 50%, runner +150% => blended +100%, +$3.00)
+  await engine.ingestJournalChunk([emit('JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN', 'c')], 700);
+  clockMs += 60_000;
+  assert.equal(await engine.processPendingEntries(), 1);
+  sellOutLamports = '75000000'; // +50% on 1,000,000 tokens
+  clockMs += 60_000;
+  assert.equal(await engine.pollOpenPositions(), 0);
+  assert.equal(engine.snapshot().openPositions.length, 1);
+  assert.equal(engine.snapshot().openPositions[0].partialExited, true);
+  assert.equal(engine.snapshot().openPositions[0].remainingTokensRaw, '500000');
+  assert.equal(notifications.some((msg) => msg.includes('PARTIAL TP1 (50% SOLD)')), true);
+  assert.equal(events.some((e) => e.mode === 'shadow-partial-exit'), true);
+  sellOutLamports = '62500000'; // +150% on 500,000 tokens (cost 25,000,000)
+  clockMs += 60_000;
+  assert.equal(await engine.pollOpenPositions(), 1);
+  assert.equal(closedTrades[2].exitReason, 'RUNNER_TP');
+  assert.equal(closedTrades[2].returnPct, 100);
+  assert.equal(closedTrades[2].pnlUsd, 3);
+  assert.equal(closedTrades[2].exitSolLamports, '100000000');
+  assert.equal(closedTrades[2].partialExited, true);
+  assert.equal(closedTrades[2].partialRealizedSolLamports, '37500000');
+
+  // Trade 4: Partial Exit + Runner Trail (+50% sell 50%, runner peak +100% -> drop to +55% => blended +52.5%)
+  await engine.ingestJournalChunk([emit('mSoLzYCxHdYgdzU16g5QSh3i5K3z3KZK7ytfqcJm7So', 'd')], 800);
+  clockMs += 60_000;
+  assert.equal(await engine.processPendingEntries(), 1);
+  sellOutLamports = '75000000';
+  clockMs += 60_000;
+  assert.equal(await engine.pollOpenPositions(), 0);
+  sellOutLamports = '50000000'; // +100% (2.0x)
+  clockMs += 60_000;
+  assert.equal(await engine.pollOpenPositions(), 0);
+  sellOutLamports = '38750000'; // +55% (1.55x, 22.5% drop from peak)
+  clockMs += 60_000;
+  assert.equal(await engine.pollOpenPositions(), 1);
+  assert.equal(closedTrades[3].exitReason, 'RUNNER_TRAIL');
+  assert.equal(closedTrades[3].returnPct, 52.5);
+
+  // Trade 5: Partial Exit + Runner Rug (+50% sell 50%, then 3x no_route => blended -25%)
+  await engine.ingestJournalChunk([emit('7vfCXTUXx5WJV5JADk17DUJ4ksgau7utNKj4b963voxs', 'e')], 900);
+  clockMs += 60_000;
+  assert.equal(await engine.processPendingEntries(), 1);
+  sellOutLamports = '75000000';
+  clockMs += 60_000;
+  assert.equal(await engine.pollOpenPositions(), 0);
+  noRouteMode = true;
+  for (let i = 0; i < 3; i++) {
+    clockMs += 4_000;
+    await engine.pollOpenPositions();
+  }
+  assert.equal(closedTrades.length, 5);
+  assert.equal(closedTrades[4].exitReason, 'RUG_NO_ROUTE');
+  assert.equal(closedTrades[4].returnPct, -25);
+  assert.equal(closedTrades[4].partialRealizedSolLamports, '37500000');
+});
